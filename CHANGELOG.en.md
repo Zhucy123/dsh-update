@@ -36,7 +36,7 @@ A round of fixes driven by real usage: from "updating errors out immediately" al
 
 ### Review and tests
 
-- Reviewed independently by **GLM-5.3** plus one external re-review; 16 points adopted (including one release blocker: a missing import made the new logic a no-op in real `/run`)
+- Reviewed independently plus one external re-review; 16 points adopted (including one release blocker: a missing import made the new logic a no-op in real `/run`)
 - Tests grew from 53 to **89**, covering: profile plan/apply/undo round-trip, mode preservation, a `git ls-tree` listing over 1 MB, real conflict scanning in `/peers`, all four helper give-up paths, and journal cleanup when `autoRestart=false`
 
 ## v2.0.2
