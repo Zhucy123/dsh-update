@@ -8,7 +8,7 @@
 
 在侧栏点一下就能升级 DSH，不用再手敲一串 git 和 pnpm 命令。
 
-[![Version](https://img.shields.io/badge/version-2.0.2-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.3-4f8cff)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#兼容性)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#安装)
@@ -113,7 +113,7 @@ pnpm install → pnpm run clean → pnpm run build
 
 构建成功后 dsh 会自动重启（完成提示里是真实倒计时，约 2 秒），页面不用你手动刷新，也不用盯终端：
 
-插件先记住当前进程的 `boot` id，然后每 0.6 秒请求一次 `/api/dsh-update/ping`（首轮 250 毫秒后就开始）。看到 `boot` 变了就说明新进程已经绑上端口，这时才 `location.reload()`。这个 `boot` 基准还会写进浏览器 `localStorage`——即使 build 阶段替换网页资源导致页面变空白、SSE 连接断开，页面重新加载时也会独立轮询 `/ping` 感知新进程并补上刷新，不依赖那条可能断开的 SSE。
+插件先记住当前进程的 `boot` id，然后每 0.2 秒请求一次 `/api/dsh-update/ping`（首轮立即发出）。看到 `boot` 变了就说明新进程已经绑上端口，这时才 `location.reload()`。这个 `boot` 基准还会写进浏览器 `localStorage`——即使 build 阶段替换网页资源导致页面变空白、SSE 连接断开，页面重新加载时也会独立轮询 `/ping` 感知新进程并补上刷新，不依赖那条可能断开的 SSE。
 
 刷新前还会再确认一次「本页需不需要刷」：`boot` 的前半段就是服务端进程的启动时刻，若它早于本页面加载时刻，说明本页本来就是新进程在服务，只清标记、不再 reload——所以你自己按过 F5 之后，不会再被多刷一次。
 
@@ -133,7 +133,7 @@ pnpm install → pnpm run clean → pnpm run build
 | 闸门 | 拦什么 | 怎么放开 |
 |---|---|---|
 | **必需路径** | 目标 tag 里没有 `packages/client/ui-context-menu/package.json`（提供 `contextMenus`）——检出后 Web UI 会停在 `Failed to load plugins` | 面板上点「仍要检出」，或设 `allowMissingRequiredPaths: true`；`requiredPaths: []` 直接关掉 |
-| **Peer 冲突** | **已启用**插件的 harness / dsh `peerDependencies` 罩不住目标版本（WorkBuddy 一类钉版本）。只扫 `dsh.profile.bundles` 里启用的插件（支持软链接 / Junction 安装的插件目录）；支持标准 npm semver 范围（含空白分隔操作符与连字符范围），prerelease 目标按其稳定版二次确认避免误报 | 默认列出后由你确认，可改 `block` / `ignore` |
+| **Peer 冲突** | **已启用**插件的 harness / dsh `peerDependencies` 罩不住目标版本（WorkBuddy 一类钉版本）。只扫 `dsh.profile.bundles` 里启用的插件（支持软链接 / Junction 安装的插件目录）；支持标准 npm semver 范围（含空白分隔操作符与连字符范围），prerelease 目标按其稳定版二次确认避免误报。只比较与 harness 同版本线的包（`@deepseek-ai/dsh-*` 等），`cordis`、`schemastery` 这类独立版本线的 peer 不参与比较 | 点「开始更新」时先在面板内预检并按插件分组列出，你确认后才执行，不会在更新途中打断；可改 `block` / `ignore` |
 | **残留 lib/** | 旧版本 gitignore 的 `lib/` 在包目录被新 tag 删掉后仍留在磁盘（典型：旧 `ui-context-menu/lib` 继续注入 `contextMenus`） | 自动处理：只删白名单根目录（`packages/`、`apps/`）下「旧树有、新树没有」的包的 `lib/` |
 | **启动日志** | 构建成功但重启后日志出现 `did not activate` / `Failed to load plugins` | 自动回滚，不需要你干预 |
 
@@ -320,7 +320,7 @@ flowchart TD
 | 启动日志出现 `Failed to load plugins` / `did not activate` | 插件已经自动回滚了，页面恢复后重开面板能看到回滚结果 |
 | 更新完仍显示「有更新」 | 更新成功时页面会自动刷新，刷新后不会再有这个问题。若是另开的标签页或刷新前就开着的面板，会停在旧视图，点「重新检查」即可 |
 | 按钮一直是个绿勾、点不动 | `done` / `error` / `confirm`（待确认）态点击即回 `idle` 并按已选网络来源/代理配置重查；取消拦截卡片按钮也会恢复正常 |
-| 更新完页面没自己刷新回来 | 先等几秒：即使 build 阶段页面变空白、SSE 断开，页面重载后仍会靠 `localStorage` 里的 boot 基准补一次自动刷新（约 0.6 秒一轮）。若确实没重启，面板会显示「重启失败，请手动重启」，点「立即重启」；也可 F5 后手动起 dsh。轮询默认等 90 秒，超时交还给你 |
+| 更新完页面没自己刷新回来 | 先等几秒：即使 build 阶段页面变空白、SSE 断开，页面重载后仍会靠 `localStorage` 里的 boot 基准补一次自动刷新（每 0.2 秒一轮）。若确实没重启，面板会显示「重启失败，请手动重启」，点「立即重启」；也可 F5 后手动起 dsh。轮询默认等 90 秒，超时交还给你 |
 
 ### 验证安装
 
@@ -395,7 +395,7 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 
 ## 版本历史
 
-当前 **v2.0.2**。完整逐版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前 **v2.0.3**。完整逐版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 隐私
 

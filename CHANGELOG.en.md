@@ -6,7 +6,40 @@ This plugin follows [semver](https://semver.org/) and is independent of DSH's `d
 
 > **npm package name**: `@zhucy123/dsh-update` (when it was published on 2026-09-02, the bare name `dsh-update` had already been registered by a third party as a 1.3KB placeholder shell package, so the scoped name was adopted; the plugin ID and the `/api/dsh-update/*` route prefix are still `dsh-update`, and the historical command in the v1.2.0 entry below is for illustration only).
 
-## v2.0.2 (current)
+## v2.0.3 (current)
+
+A round of fixes driven by real usage: from "updating errors out immediately" all the way to "the screen stays blank too long after a rollback". Four problem areas and 11 points from third-party review, all covered by behavioural tests. **Compatibility note**: from this release the plugin aligns a profile's `dsh.profile.bundles` with the target version automatically (automatic pruning only — it never enables anything on its own).
+
+### Critical fixes
+
+- **Every update/restart failed with `cannot get property "webServer" without inject`**: `inject` only declared `connection`, yet the code read `ctx.webServer` directly, which cordis' proxy trap rejects. Added `optionalService()` — it tries `ctx.get(name)` first (no inject required) and falls back to a guarded property read — used by `resolveListeningPort` and `countRunningAgents`
+- **Every update reported 7 bogus plugin conflicts**: peers were matched by `/dsh|harness|deepseek/` and their ranges were compared against the harness target tag. But `@deepseek-ai/cordis` (4.x), `@deepseek-ai/schemastery` (3.x) and `dsh-better-sidebar` (0.33.x) version independently and can never satisfy a 0.2.x range. Narrowed to harness-synced packages only: a real profile went from 7 false positives to 0, while genuine WorkBuddy-style pins are still reported
+
+### Interaction
+
+- **Peer-conflict confirmation moved into the check panel**: new `/api/dsh-update/peers?tag=` pre-check (scans the profile only — no git, no network). Pressing "start update" pre-checks first and, if there are conflicts, asks **in the panel** instead of interrupting a run halfway. The confirmation carries `peerConflictAckTarget`, and the server only honours it when it equals this run's real target — so a new release appearing while the panel is open still gets asked
+- **Conflicts render as per-plugin cards**: they used to be one dense monospace block with the plugin name buried mid-line. Now each plugin gets a card, dependencies are listed one per row with ranges highlighted, and multiple dependencies of the same plugin are merged
+- **A long build no longer looks hung**: one measured rollback spent **6m20s in `pnpm run build`**, during which the server sends no further progress events and the UI showed only a looping animation. The progress view now shows "Elapsed: N min M s" (ticking every second) and, once the build phase starts, states that 5-6 minutes is normal on this machine and no manual refresh is needed
+- **Restart failures surface in the panel**: when the helper gives up it writes `~/.dsh/restart-failed.json`; `/status` reads it and the panel shows a red notice (consumed once, ignored after 30 minutes)
+
+### Refresh and process lifecycle
+
+- **Faster auto-refresh after a restart**: polling went from "first probe after 250 ms, then every 600 ms" to a flat 200 ms with an immediate first probe. A/B measurement: worst-case detection 502 ms → 110 ms
+- **`EADDRINUSE` double-start eliminated**: the old socket may not be reclaimed by the kernel the instant the port looks free, so launching the replacement immediately hit `EADDRINUSE` and killed it outright. All three helpers now confirm the port stays free before launching; `restartHelper` used to log `starting anyway` on timeout and now gives up explicitly, retrying once if the replacement never binds
+- **`listPackageDirs` silently returned nothing**: `git ls-tree -r` output exceeds Node's default 1 MB `maxBuffer`, `ENOBUFS` was swallowed into `[]`, and orphan `lib/` cleanup was skipped on every update. With an explicit `maxBuffer` it returns 444 entries instead of 0
+
+### Profile bundle alignment
+
+- **Stale entries are pruned automatically on rollback**: after switching to an older tag, bundle names left in the profile that the tag no longer ships produced `skipping profile bundle "...": cannot resolve` on every boot. They are now removed from `dsh.profile.bundles` and the change is logged
+- **New entries are reported but never enabled automatically**: bundles introduced by a newer version are listed in a notice with the `dsh plugin --profile <profile> add <name>` command. **Not** enabling them is deliberate: a healthy profile already leaves plenty of bundles off, and `dsh-headless`/`dsh-acp-app`/`dsh-sdk-app` are mutually exclusive run shapes while the IM connectors are opt-in
+- **Writes are transactional**: the plan is computed before the checkout (computed only, never written), applied after a successful checkout, and snapshotted to `~/.dsh/profile-bundles-undo.json` so a helper can restore it if the build fails or rolls back. Only the `dsh.profile.bundles` array changes; the file's mode is preserved and replaced atomically
+
+### Review and tests
+
+- Reviewed independently by **GLM-5.3** plus one external re-review; 16 points adopted (including one release blocker: a missing import made the new logic a no-op in real `/run`)
+- Tests grew from 53 to **89**, covering: profile plan/apply/undo round-trip, mode preservation, a `git ls-tree` listing over 1 MB, real conflict scanning in `/peers`, all four helper give-up paths, and journal cleanup when `autoRestart=false`
+
+## v2.0.2
 
 A focused hardening release addressing all 9 issues from code review — adding repository identity verification, mirror tag SHA verification, temp `.cjs` helpers with async spawn failure protection, broader supervisor detection, and 16 new runtime behaviour tests.
 

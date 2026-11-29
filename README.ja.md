@@ -8,7 +8,7 @@
 
 サイドバーのボタンを 1 回押すだけで DSH をアップグレードできます。git や pnpm のコマンドを手打ちする必要はもうありません。
 
-[![Version](https://img.shields.io/badge/version-2.0.2-4f8cff)](CHANGELOG.ja.md)
+[![Version](https://img.shields.io/badge/version-2.0.3-4f8cff)](CHANGELOG.ja.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#互換性)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#インストール)
@@ -115,7 +115,7 @@ pnpm install → pnpm run clean → pnpm run build
 
 ビルドが成功すると dsh は自動で再起動します（完了メッセージのカウントダウンは実際の残り時間で、約 2 秒）。ページを手動で再読み込みする必要も、ターミナルを見張る必要もありません。
 
-プラグインはまず現在のプロセスの `boot` id を記録し、それから 0.6 秒ごとに `/api/dsh-update/ping` を叩きます（初回は実行終了の 250 ミリ秒後）。`boot` が変わっていれば新しいプロセスがポートを掴んだ証拠なので、その時点で初めて `location.reload()` します。同じ `boot` 基準はブラウザの `localStorage` にも保存され、ビルドが Web アセットを置き換えてページが真っ白になり SSE が切れても、再読み込み後のページが単独で `/ping` を叩いて再読み込みを完了します。
+プラグインはまず現在のプロセスの `boot` id を記録し、それから 0.2 秒ごとに `/api/dsh-update/ping` を叩きます（初回は即時）。`boot` が変わっていれば新しいプロセスがポートを掴んだ証拠なので、その時点で初めて `location.reload()` します。同じ `boot` 基準はブラウザの `localStorage` にも保存され、ビルドが Web アセットを置き換えてページが真っ白になり SSE が切れても、再読み込み後のページが単独で `/ping` を叩いて再読み込みを完了します。
 
 再読み込みの前に、そもそもこのページに必要かをもう一度確認します。`boot` の前半分はホストプロセスの起動時刻なので、それがこのページの読み込み時刻より前なら、その新プロセスはもともとこのページを配信しています——マーカーを消すだけで再読み込みはしません。そのため、ご自身で F5 を押した後に二度目の自動再読み込みが走ることはありません。
 
@@ -135,7 +135,7 @@ pnpm install → pnpm run clean → pnpm run build
 | ゲート | 何を止めるか | 解除方法 |
 |---|---|---|
 | **必須パス** | 対象 tag に `packages/client/ui-context-menu/package.json`（`contextMenus` を提供）が無い——チェックアウトすると Web UI が `Failed to load plugins` で止まる | パネルの「それでもチェックアウト」を押す、`allowMissingRequiredPaths: true` を設定する、または `requiredPaths: []` でチェック自体を無効化 |
-| **Peer 競合** | **有効化済み**プラグインの harness / dsh `peerDependencies` が対象バージョンをカバーできない（WorkBuddy のようにバージョンを固定するもの）。`dsh.profile.bundles` の有効なバンドルのみを走査し（シンボリックリンク / Junction 導入ディレクトリにも対応）、空白区切り演算子やハイフン範囲を含む標準 npm semver 範囲に対応。prerelease 対象は安定版でも二重確認して誤検知を防止 | デフォルトでは一覧を出して確認を求めます。`block` / `ignore` に変更できます |
+| **Peer 競合** | **有効化済み**プラグインの harness / dsh `peerDependencies` が対象バージョンをカバーできない（WorkBuddy のようにバージョンを固定するもの）。`dsh.profile.bundles` の有効なバンドルのみを走査し（シンボリックリンク / Junction 導入ディレクトリにも対応）、空白区切り演算子やハイフン範囲を含む標準 npm semver 範囲に対応。prerelease 対象は安定版でも二重確認して誤検知を防止。比較するのは harness と同じバージョン系列のパッケージ（`@deepseek-ai/dsh-*` など）のみで、`cordis` や `schemastery` のような独自系列の peer は対象外です | 「更新を開始」を押すとパネル内で事前チェックし、プラグイン単位で一覧表示してから実行します（更新の途中で割り込むことはありません）。`block` / `ignore` に変更できます |
 | **残留 lib/** | 旧バージョンで gitignore されていた `lib/` が、パッケージディレクトリごと新 tag に消された後もディスクに残る（典型例：古い `ui-context-menu/lib` が `contextMenus` を注入し続ける） | 自動処理：ホワイトリストのルート（`packages/`、`apps/`）配下で「旧ツリーにあり新ツリーに無い」パッケージの `lib/` だけを削除 |
 | **起動ログ** | ビルドは成功したのに、再起動後のログに `did not activate` / `Failed to load plugins` が出る | 自動ロールバック。手を出す必要はありません |
 
@@ -320,7 +320,7 @@ flowchart TD
 | 起動ログに `Failed to load plugins` / `did not activate` が出る | プラグインが既に自動ロールバックしています。ページが戻ってからパネルを開き直すと、ロールバックの結果を確認できます |
 | 更新後も「更新あり」と表示される | 更新成功時はページが自動で更新されるので、更新後はこの問題は起きません。別タブの場合や、更新前に開いていたパネルは古い表示のまま残るので、「再確認」を押してください |
 | ボタンが緑のチェックマークのままで押せない | `done` / `error` / `confirm` 状態でクリックすると `idle` に戻り、選択済みのネットワーク経路・プロキシ設定を保ったまま再確認します。確認カードをキャンセルしても通常状態に戻ります |
-| 更新後にページが自動で戻ってこない | まず数秒お待ちください。ビルドでページが真っ白になり SSE が切れても、再読み込み後のページは `localStorage` の boot 基準から `/ping` を約 0.6 秒間隔で叩き続けます。本当に再起動していない場合はパネルに「再起動に失敗しました。手動で再起動してください」と出るので、隣の「今すぐ再起動」を押してください。F5 の後に手動で dsh を起動してもかまいません。ポーリングはデフォルトで 90 秒待ち、タイムアウトすると制御を返します |
+| 更新後にページが自動で戻ってこない | まず数秒お待ちください。ビルドでページが真っ白になり SSE が切れても、再読み込み後のページは `localStorage` の boot 基準から `/ping` を 0.2 秒間隔で叩き続けます。本当に再起動していない場合はパネルに「再起動に失敗しました。手動で再起動してください」と出るので、隣の「今すぐ再起動」を押してください。F5 の後に手動で dsh を起動してもかまいません。ポーリングはデフォルトで 90 秒待ち、タイムアウトすると制御を返します |
 
 ### インストールの確認
 
@@ -395,7 +395,7 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 
 ## バージョン履歴
 
-現在 **v2.0.2**。バージョンごとの完全な記録は [CHANGELOG.ja.md](CHANGELOG.ja.md) を参照してください。
+現在 **v2.0.3**。バージョンごとの完全な記録は [CHANGELOG.ja.md](CHANGELOG.ja.md) を参照してください。
 
 ## プライバシー
 

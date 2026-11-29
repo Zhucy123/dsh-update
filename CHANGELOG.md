@@ -6,7 +6,40 @@
 
 > **npm 包名**:`@zhucy123/dsh-update`(2026-09-02 发布时,裸名 `dsh-update` 已被第三方注册为 1.3KB 占位空壳包,故采用 scoped 名;插件 ID 与 `/api/dsh-update/*` 路由前缀仍为 `dsh-update`,下方 v1.2.0 条目中的历史命令仅作说明)。
 
-## v2.0.2(当前)
+## v2.0.3(当前)
+
+以真实使用反馈为线索的一轮修复：从「更新直接报错」一路排查到「回退后空白屏太久」。共四组问题、11 项第三方审查意见，全部带行为测试。**兼容性提醒**：本次改动开始会按目标版本自动对齐 profile 的 `dsh.profile.bundles`（只自动清理，不自动启用）。
+
+### 致命修复
+
+- **每次更新/重启都失败于 `cannot get property "webServer" without inject`**：`inject` 只声明了 `connection`，却直接读取 `ctx.webServer`，cordis 的代理 trap 会抛错。新增 `optionalService()`，优先 `ctx.get(name)`（不需要 inject）再退回带保护的属性读取，用于 `resolveListeningPort` 与 `countRunningAgents`
+- **每次更新都误报 7 条插件冲突**：原先用 `/dsh|harness|deepseek/` 匹配 peer 包名，再拿 harness 目标 tag 去比它们的版本范围。但 `@deepseek-ai/cordis`（4.x）、`@deepseek-ai/schemastery`（3.x）、`dsh-better-sidebar`（0.33.x）走独立版本线，必然不满足。收窄为只比较与 harness 同版本线的包，实测真实 profile 从 7 条误报降为 0，WorkBuddy 这类真冲突仍能报出
+
+### 交互改进
+
+- **peer 冲突确认提前到检查面板**：新增 `/api/dsh-update/peers?tag=` 轻量预检（只扫 profile，不碰 git、不联网）。点「开始更新」时先预检，有冲突就**在面板内**确认，不再等更新跑到一半才弹窗打断。确认会带上 `peerConflictAckTarget`，服务端只在它等于本次真实目标版本时才放行——面板开着期间远程又发了新版时仍会再问
+- **冲突展示改为按插件分组**：原先把 profile、插件、依赖、版本范围挤在一行等宽文本里，插件名埋在中间。现在一个插件一张卡片，依赖逐条列出、版本范围高亮，同一插件的多条依赖会合并
+- **长构建不再像卡死**：实测一次回退的 `pnpm run build` 耗时 **6 分 20 秒**，期间服务端不再发进度事件，界面只有循环动画。进度视图现在显示「已用时 N 分 M 秒」（每秒刷新），进入构建阶段时额外说明「本机通常要 5～6 分钟，不用手动刷新」
+- **重启失败会出现在面板**：helper 放弃拉起时写 `~/.dsh/restart-failed.json`，`/status` 读出并在面板红字提示（读一次即消费，超 30 分钟忽略）
+
+### 刷新与进程生命周期
+
+- **重启后自动刷新提速**：轮询从「首探 250ms + 每 600ms」改为匀速 200ms + 立即首探。A/B 实测最坏发现延迟 502ms → 110ms
+- **消除 `EADDRINUSE` 双启动**：端口刚释放时旧 socket 可能还没被内核回收，立刻拉起替换进程会撞上 `EADDRINUSE` 导致新进程整体启动失败。三条 helper 在端口释放后加「静置确认」，`restartHelper` 原来超时后仍 `starting anyway`，改为明确放弃并在绑不上端口时重试一次
+- **修复 `listPackageDirs` 静默失效**：`git ls-tree -r` 的输出超过 Node 默认 1MB `maxBuffer`，`ENOBUFS` 被 `catch` 吞成 `[]`，导致 orphan `lib/` 清理在每次更新时都被跳过。显式放大 `maxBuffer` 后实测从 0 个恢复为 444 个
+
+### profile bundle 自动对齐
+
+- **回退时自动清理失效项**：回退到旧 tag 后，profile 里残留的、该版本已不存在的 bundle 会让启动日志出现 `skipping profile bundle "...": cannot resolve`。现在会从 `dsh.profile.bundles` 中移除，并在日志中说明
+- **更新时新增项只告知、不擅自启用**：新版本引入的 bundle 会以 notice 列出，并提示用 `dsh plugin --profile <profile> add <包名>` 手动启用。**不自动启用**是有意的：健康 profile 本来就有大量未启用的 bundle，其中 `dsh-headless`/`dsh-acp-app`/`dsh-sdk-app` 是互斥的运行形态，IM 连接器则是可选项
+- **写入是事务性的**：计划在 checkout 前算好（只算不写），写入在 checkout 成功之后，并把快照写入 `~/.dsh/profile-bundles-undo.json`；构建失败或回滚时由 helper 读该快照还原。只改 `dsh.profile.bundles` 一个数组，保留原文件权限，原子替换
+
+### 审查与测试
+
+- 经 **GLM-5.3 独立审查**与一轮外部复核，共采纳 16 条意见（含 1 条发布阻断项：新函数漏导入导致修复在真实 `/run` 中不生效）
+- 测试由 53 条扩充至 **89 条**，新增用例覆盖：profile 计划/写入/撤销往返、权限保留、超过 1MB 的 `git ls-tree` 清单、`/peers` 真实冲突扫描、helper 四条放弃路径、`autoRestart=false` 时清理快照
+
+## v2.0.2
 
 围绕代码审查发现的问题完成一轮集中安全边界与进程生命周期加固，补齐仓库身份识别、镜像 SHA 校验、Helper 临时脚本与异步失败保护、全面监督进程识别以及 16 项真实运行时行为测试。
 

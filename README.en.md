@@ -8,7 +8,7 @@
 
 Upgrade DSH with one click in the sidebar — no more typing out a string of git and pnpm commands.
 
-[![Version](https://img.shields.io/badge/version-2.0.2-4f8cff)](CHANGELOG.en.md)
+[![Version](https://img.shields.io/badge/version-2.0.3-4f8cff)](CHANGELOG.en.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#compatibility)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#installation)
@@ -115,7 +115,7 @@ Every step is streamed as `text/event-stream`, so the output of each step shows 
 
 After a successful build, dsh restarts automatically (the completion notice shows a real countdown, about 2 seconds) — no manual page refresh and no watching a terminal:
 
-The plugin first records the `boot` id of the current process, then requests `/api/dsh-update/ping` every 0.6 seconds (the first call is 250 ms after the run ends). When `boot` changes, the new process has bound the port, and only then does it call `location.reload()`. The same `boot` baseline is written to browser `localStorage`, so even if the build replaces the web assets, blanks the page and severs the SSE, a freshly loaded page still polls `/ping` on its own and completes the reload without depending on that stream.
+The plugin first records the `boot` id of the current process, then requests `/api/dsh-update/ping` every 0.2 seconds (the first probe is immediate). When `boot` changes, the new process has bound the port, and only then does it call `location.reload()`. The same `boot` baseline is written to browser `localStorage`, so even if the build replaces the web assets, blanks the page and severs the SSE, a freshly loaded page still polls `/ping` on its own and completes the reload without depending on that stream.
 
 Before reloading it checks one more thing: whether this page needs it at all. The first half of `boot` is the host process start time, so if that predates this page load, the new process was already serving this page — the marker is cleared and no reload happens. That is why pressing F5 yourself is not followed by a second automatic reload.
 
@@ -135,7 +135,7 @@ The dangerous part of an update is not failing to fetch — it is ending up with
 | Gate | Blocks | How to release it |
 |---|---|---|
 | **Required paths** | The target tag is missing `packages/client/ui-context-menu/package.json` (which provides `contextMenus`) — after checkout the web UI sits at `Failed to load plugins` | Click "Check out anyway" in the panel, or set `allowMissingRequiredPaths: true`; `requiredPaths: []` turns the check off entirely |
-| **Peer conflicts** | Enabled plugins' harness / dsh `peerDependencies` don't cover the target version (WorkBuddy-style pins). Scans only enabled bundles in `dsh.profile.bundles` (including symlink / Junction plugin directories), supports standard npm semver ranges (including whitespace-separated operators and hyphen ranges), and cross-checks prereleases against their stable version to avoid false positives | Listed for you to confirm by default; can be set to `block` / `ignore` |
+| **Peer conflicts** | Enabled plugins' harness / dsh `peerDependencies` don't cover the target version (WorkBuddy-style pins). Scans only enabled bundles in `dsh.profile.bundles` (including symlink / Junction plugin directories), supports standard npm semver ranges (including whitespace-separated operators and hyphen ranges), and cross-checks prereleases against their stable version to avoid false positives. Only packages on the harness version line are compared (`@deepseek-ai/dsh-*` etc.); independently versioned peers such as `cordis` and `schemastery` are not | Pre-checked in the panel (grouped per plugin) when you press "start update", so a run is never interrupted halfway; can be set to `block` / `ignore` |
 | **Leftover lib/** | A `lib/` directory gitignored by an older version survives on disk after the new tag deletes that package (the classic case: an old `ui-context-menu/lib` keeps injecting `contextMenus`) | Automatic: deletes only the `lib/` of packages that exist in the old tree but not the new one, under the whitelisted top-level dirs (`packages/`, `apps/`) |
 | **Startup log** | The build succeeded but the log after restart contains `did not activate` / `Failed to load plugins` | Automatic rollback, no intervention needed |
 
@@ -320,7 +320,7 @@ flowchart TD
 | `Failed to load plugins` / `did not activate` in the startup log | The plugin has already rolled back; reopen the panel once the page recovers to see the rollback result |
 | It still says "update available" after updating | A successful update refreshes the page automatically, and this doesn't happen after that refresh. A separate tab, or a panel opened before the refresh, stays on the old view — click "Check again" |
 | The button stays a green check and won't respond | Clicking in the `done` / `error` / `confirm` state returns it to `idle` and re-checks with the selected network source and proxy configuration; cancelling the interception card also restores the button |
-| The page didn't come back after updating | Wait a few seconds first: even if the build blanks the page and severs the SSE, the reloaded page still polls `/ping` (about twice a second) from the `localStorage` boot baseline. If the restart genuinely did not happen, the panel shows "Restart failed, please restart manually" — click "Restart now" beside it, or press F5 and start dsh yourself. Polling waits 90 seconds by default, then hands control back to you |
+| The page didn't come back after updating | Wait a few seconds first: even if the build blanks the page and severs the SSE, the reloaded page still polls `/ping` (every 0.2 s) from the `localStorage` boot baseline. If the restart genuinely did not happen, the panel shows "Restart failed, please restart manually" — click "Restart now" beside it, or press F5 and start dsh yourself. Polling waits 90 seconds by default, then hands control back to you |
 
 ### Verifying the install
 
@@ -395,7 +395,7 @@ The repo standardizes on `* text=auto eol=crlf`: stored as LF inside the repo, c
 
 ## Version history
 
-Currently **v2.0.2**. See [CHANGELOG.en.md](CHANGELOG.en.md) for the full per-version history.
+Currently **v2.0.3**. See [CHANGELOG.en.md](CHANGELOG.en.md) for the full per-version history.
 
 ## Privacy
 
