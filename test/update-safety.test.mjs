@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto'
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
-import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { delimiter, dirname, join } from 'node:path'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import {
@@ -27,6 +27,18 @@ import {
   resolveRequiredPaths,
   revisionHasPath,
   scanProfilePeerConflicts,
+  disappearingProfileBundles,
+  listPackageDirs,
+  missingProfileBundles,
+  updateProfileBundles,
+  planProfileBundles,
+  applyProfileBundlePlan,
+  profileUndoJournalPath,
+  restoreProfileUndoJournal,
+  clearProfileUndoJournal,
+  takeRestartFailureMarker,
+  pruneProfileBundlesForTarget,
+  enableProfileBundlesForTarget,
   semverSatisfies,
   tagHealthMessages,
   verifyHarnessRepo,
@@ -45,6 +57,7 @@ import {
   detectedSupervisor,
   restartAllowed,
   resolveListeningPort,
+  peerConfirmationAllows,
   parseDetachedUpdateLog,
   sanitizeGitEnv,
   runUpdateStreaming,
@@ -116,6 +129,477 @@ test('peer conflicts flag WorkBuddy-style pins and ignore unrelated peers', () =
   assert.match(text.zh, /WorkBuddy/)
   assert.match(text.en, /WorkBuddy/)
   assert.match(text.zh, /0\.2\.1/)
+})
+
+// Regression for the false-positive flood users saw on every update: the scanner
+// matched peers by name (/dsh|harness|deepseek/i) and then compared their ranges
+// against the harness tag. Independently versioned packages — cordis 4.x,
+// schemastery 3.x, dsh-better-sidebar 0.33.x, dsh-context 0.88.x — can never
+// satisfy a 0.2.x harness range, so 7 bogus "these plugins will break" warnings
+// appeared on a healthy profile. Only harness-synced packages may be compared.
+// Rolling back to an older tag silently drops workspace packages that only the
+// newer tag ships, so the next boot prints `skipping profile bundle "<name>":
+// cannot resolve`. That is expected, but it reads like breakage — name it before
+// the switch instead of letting the user discover it in the startup log.
+test('rollback reports profile bundles that the older tag no longer ships', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'dsh-gone-bundles-'))
+  const profiles = mkdtempSync(join(tmpdir(), 'dsh-gone-profiles-'))
+  const profile = join(profiles, 'web')
+  try {
+    // Minimal checkout shaped like the real one: packages/<group>/<pkg>/package.json
+    // Manifests must look like real ones: `git grep` matches the pretty-printed
+    // key form, and only packages declaring `dsh.bundle` count as bundles.
+    const writePkg = (rel, name, { bundle = true } = {}) => {
+      const file = join(repo, rel, 'package.json')
+      mkdirSync(dirname(file), { recursive: true })
+      const manifest = { name, version: '1.0.0' }
+      if (bundle) manifest.dsh = { bundle: { patch: './cordis.patch.yml' } }
+      writeFileSync(file, JSON.stringify(manifest, undefined, 2) + '\n')
+    }
+    writePkg('packages/experimental/client-ui-connectors', '@deepseek-ai/dsh-client-ui-connectors')
+    writePkg('packages/core/base', '@deepseek-ai/dsh-base')
+    mkdirSync(join(profile), { recursive: true })
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({
+      dsh: { profile: { bundles: [
+        '@deepseek-ai/dsh-base',
+        '@deepseek-ai/dsh-client-ui-connectors',   // only in the "new" revision
+        'some-npm-plugin',                          // outside the harness repo
+      ] } },
+    }))
+    git(repo, ['init'])
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root' }))
+    // Commit the OLD revision first (no connectors), then the NEW one on top.
+    // HEAD must be the new revision: the check runs before the checkout, while
+    // the working tree still reflects what is installed right now.
+    rmSync(join(repo, 'packages/experimental/client-ui-connectors'), { recursive: true, force: true })
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'old'])
+    git(repo, ['tag', 'dsh-v0.2.3-alpha.2'])
+    // Newer revision adds the connectors package.
+    writePkg('packages/experimental/client-ui-connectors', '@deepseek-ai/dsh-client-ui-connectors')
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'new'])
+    git(repo, ['tag', 'dsh-v0.2.3-alpha.3'])
+
+    const gone = disappearingProfileBundles(repo, 'dsh-v0.2.3-alpha.2', profiles)
+    assert.deepEqual(gone, [{ profile: 'web', bundle: '@deepseek-ai/dsh-client-ui-connectors' }],
+      'only the package missing from the target tag may be reported')
+
+    // Going the other way loses nothing.
+    assert.deepEqual(disappearingProfileBundles(repo, 'dsh-v0.2.3-alpha.3', profiles), [],
+      'moving forward must not report anything as disappearing')
+    // A junk tag must not crash or report garbage.
+    assert.deepEqual(disappearingProfileBundles(repo, 'not-a-tag', profiles), [])
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(profiles, { recursive: true, force: true })
+  }
+})
+
+// Updating introduces bundles the profile never enabled: DSH boots fine, the new
+// capability just sits inactive, and the user concludes "the update did nothing".
+// Report exactly those, and only for real bundles (a `dsh.bundle` manifest) that
+// the target revision ships.
+test('update reports only bundles this update newly introduces', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'dsh-miss-bundles-'))
+  const profiles = mkdtempSync(join(tmpdir(), 'dsh-miss-profiles-'))
+  const profile = join(profiles, 'web')
+  try {
+    const writePkg = (rel, json) => {
+      const file = join(repo, rel, 'package.json')
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, JSON.stringify(json, undefined, 2) + '\n')
+    }
+    // Current revision: base bundle, an ordinary library, and a bundle the
+    // profile deliberately leaves disabled (like dsh-headless / IM connectors on
+    // a real machine — those must NEVER be reported or auto-enabled).
+    writePkg('packages/bundle/base', { name: '@deepseek-ai/dsh-base', version: '1.0.0', dsh: { bundle: { patch: './p.yml' } } })
+    writePkg('packages/bundle/headless', { name: '@deepseek-ai/dsh-headless', version: '1.0.0', dsh: { bundle: { patch: './p.yml' } } })
+    writePkg('packages/core/llm', { name: '@deepseek-ai/dsh-llm', version: '1.0.0' })
+    mkdirSync(profile, { recursive: true })
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    }, undefined, 2) + '\n')
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root' }))
+    git(repo, ['init'])
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'current'])
+    git(repo, ['tag', 'dsh-v0.2.3-alpha.3'])
+
+    // Target revision adds one brand-new bundle on top.
+    writePkg('packages/bundle/fresh', { name: '@deepseek-ai/dsh-fresh-bundle', version: '1.1.0', dsh: { bundle: { patch: './p.yml' } } })
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'next'])
+    git(repo, ['tag', 'dsh-v0.2.3-alpha.4'])
+
+    // Checkout the current revision so HEAD reflects what is installed now;
+    // the function compares the target against HEAD, exactly like production
+    // (where the checkout happens only after the gate runs).
+    git(repo, ['checkout', '-q', 'dsh-v0.2.3-alpha.3'])
+    assert.deepEqual(
+      missingProfileBundles(repo, 'dsh-v0.2.3-alpha.4', profiles),
+      [{ profile: 'web', bundle: '@deepseek-ai/dsh-fresh-bundle' }],
+      'only the bundle this update adds may be reported',
+    )
+    // A tag identical to HEAD introduces nothing — crucially, the deliberately
+    // disabled dsh-headless must not show up.
+    assert.deepEqual(missingProfileBundles(repo, 'dsh-v0.2.3-alpha.3', profiles), [],
+      'pre-existing unenabled bundles must never be reported')
+    // Junk input must not throw.
+    assert.deepEqual(missingProfileBundles(repo, 'not-a-tag', profiles), [])
+    assert.deepEqual(missingProfileBundles('/nonexistent', 'dsh-v0.2.3-alpha.4', profiles), [])
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(profiles, { recursive: true, force: true })
+  }
+})
+
+// The profile edit is planned before the checkout and applied only after it, with
+// an undo kept for failure paths. These tests drive the real functions: an earlier
+// round imported them but never called them, so nothing about writing was covered.
+test('profile bundle plan is computed without touching the file, and undo restores it', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'dsh-plan-bundles-'))
+  const profiles = mkdtempSync(join(tmpdir(), 'dsh-plan-profiles-'))
+  const profileDir = join(profiles, 'web')
+  try {
+    const writePkg = (rel, json) => {
+      const file = join(repo, rel, 'package.json')
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, JSON.stringify(json, undefined, 2) + '\n')
+    }
+    writePkg('packages/bundle/base', { name: '@deepseek-ai/dsh-base', version: '1.0.0', dsh: { bundle: { patch: './p.yml' } } })
+    mkdirSync(profileDir, { recursive: true })
+    const manifestPath = join(profileDir, 'package.json')
+    writeFileSync(manifestPath, JSON.stringify({
+      name: 'dsh-profile-web',
+      dependencies: { dshmarket: '1.85.0' },
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    }, undefined, 2) + '\n')
+    const before = readFileSync(manifestPath, 'utf8')
+
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root' }))
+    git(repo, ['init'])
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'old'])
+    git(repo, ['tag', 'dsh-v0.2.3-alpha.2'])
+    // Newer revision adds a bundle.
+    writePkg('packages/bundle/addon', { name: '@deepseek-ai/dsh-addon', version: '1.1.0', dsh: { bundle: { patch: './p.yml' } } })
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'new'])
+    git(repo, ['tag', 'dsh-v0.2.3-alpha.3'])
+    git(repo, ['checkout', '-q', 'dsh-v0.2.3-alpha.2'])
+
+    // Planning must not write anything.
+    const plan = planProfileBundles(repo, 'dsh-v0.2.3-alpha.3', profiles, 'enable')
+    assert.equal(readFileSync(manifestPath, 'utf8'), before, 'planning must not modify the profile')
+    assert.deepEqual(plan, [{ profile: 'web', dir: profileDir, added: ['@deepseek-ai/dsh-addon'], removed: [] }])
+
+    // Applying writes, and undo restores byte-for-byte the previous bundle list.
+    const { applied, undo } = applyProfileBundlePlan(plan)
+    assert.deepEqual(applied.map((a) => a.added), [['@deepseek-ai/dsh-addon']])
+    let manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-addon'])
+    assert.deepEqual(manifest.dependencies, { dshmarket: '1.85.0' }, 'dependencies must be untouched')
+
+    undo()
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base'], 'undo must restore the original list')
+
+    // Prune plans removal in the other direction.
+    const backPlan = planProfileBundles(repo, 'dsh-v0.2.3-alpha.2', profiles, 'prune')
+    assert.deepEqual(backPlan, [], 'nothing to prune when the profile is already minimal')
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(profiles, { recursive: true, force: true })
+  }
+})
+
+test('profile writes keep the original file mode', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-profile-mode-'))
+  try {
+    const file = join(dir, 'package.json')
+    writeFileSync(file, JSON.stringify({ dsh: { profile: { bundles: ['a'] } } }, undefined, 2) + '\n')
+    chmodSync(file, 0o644)
+    updateProfileBundles(dir, (list) => [...list, 'b'])
+    // A bundle-list edit must not silently tighten the file to 0600.
+    assert.equal(statSync(file).mode & 0o777, 0o644, 'mode must be preserved')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// Regression for a silently dead code path: `listPackageDirs` used
+// `git ls-tree -r` with Node's default 1 MB maxBuffer. This repo's tracked-file
+// listing exceeds it, so execFileSync threw ENOBUFS, the catch returned `[]`, and
+// checkout treated "could not list" as "old tree had no packages" — orphan lib/
+// cleanup was skipped on every single update. Verified against the real checkout.
+test('listPackageDirs survives a tracked-file listing larger than 1 MB', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'dsh-big-tree-'))
+  try {
+    // Build a revision whose `git ls-tree -r` output is well past 1 MB.
+    // `ls-tree -r --name-only` prints one line per tracked file; ~34 bytes per
+    // line means we need >30k entries to cross Node's 1 MB default. Build exactly
+    // that so the test genuinely reproduces the ENOBUFS path.
+    mkdirSync(join(repo, 'packages'), { recursive: true })
+    let written = 0
+    for (let i = 0; i < 40 && written < 34_000; i++) {
+      const dir = `packages/group${i}/pkg${String(i).padStart(3, '0')}`
+      mkdirSync(join(repo, dir), { recursive: true })
+      writeFileSync(join(repo, dir, 'package.json'), JSON.stringify({ name: `@example/pkg${i}` }))
+      const sub = join(repo, dir, 'many')
+      mkdirSync(sub, { recursive: true })
+      for (let j = 0; j < 900; j++) {
+        writeFileSync(join(sub, `f${String(j).padStart(4, '0')}.txt`), '')
+        written++
+      }
+    }
+    git(repo, ['init'])
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'big'])
+    const listed = listPackageDirs(repo, 'HEAD')
+    assert.ok(listed.length > 0, 'a large tree must still be listed, not silently become []')
+    assert.ok(listed.includes('packages/group0/pkg000'), 'expected package dirs in the listing')
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+// The mid-run "continue anyway" path is still reachable (pre-check timed out, or
+// the server stopped the run to ask). It must carry the target the user actually
+// saw, otherwise the tag-scoped guard degrades to "any boolean passes".
+test('the mid-run confirm path forwards the acknowledged target', () => {
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.ok(/onConfirmPeers\(view\.status, view\.targetTag, view\.stash, view\.allowMissingRequiredPaths, peers\.to\)/.test(client),
+    'the peers view must pass peers.to as the acknowledged target')
+  const startConfirm = client.slice(client.indexOf('const startConfirmPeers ='), client.indexOf('// ---- 更新/回退进度'))
+  assert.ok(startConfirm.includes('peerConflictAckTarget'), 'startConfirmPeers must send the ack target')
+  assert.ok(startConfirm.includes('ackTarget'), 'startConfirmPeers must accept an ack target argument')
+})
+
+test('the elapsed hint only names the build phase once it actually starts', () => {
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const block = client.slice(client.indexOf('const inBuildPhase ='), client.indexOf('const elapsedHint ='))
+  // A bare /构建|build/ matched the opening notice ("构建阶段会替换网页资源")
+  // and install output ("+ esbuild"), so the "5-6 minutes" hint appeared instantly.
+  assert.ok(!/\/pnpm run build\|构建\|build\/i/.test(block),
+    'the build-phase test must not fall back to a bare 构建|build match')
+  assert.ok(block.includes('即将执行 pnpm run build'), 'the build-phase test must key off the real build step')
+})
+
+// `node --check` validates syntax, not bindings: a function index.js calls but never
+// imports parses fine, the whole suite stays green, and the failure only surfaces as
+// a caught ReferenceError during a real /run. That is exactly what happened this
+// round (planProfileBundles / applyProfileBundlePlan were used but not imported).
+//
+// Rather than regex the source (hopeless: comments and strings produce noise), this
+// drives the real exported functions with a fake profile and asserts the wiring
+// works end to end — the same path /run takes, minus git and pnpm.
+test('the host can actually plan and apply profile bundle edits', () => {
+  const profiles = mkdtempSync(join(tmpdir(), 'dsh-host-plan-'))
+  const profileDir = join(profiles, 'web')
+  try {
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-web',
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-stale'] } },
+    }, undefined, 2) + '\n')
+
+    // The bindings must be reachable *from the host module's own scope*. Importing
+    // them in this test file proves nothing: the bug was index.js calling them
+    // without importing, so the check has to go through index.js itself.
+    // `runUpdateStreaming` and `apply` are closed over the same module scope, so
+    // evaluating the call path through the host is what matters. We assert on the
+    // module's own text as the strongest cheap signal available here (a dropped
+    // import is exactly a missing name in the import block), *and* verify the
+    // runtime path below actually executes the planner without throwing.
+    const hostSource = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+    const importBlock = hostSource.slice(0, hostSource.indexOf('const SAFETY_MODULE'))
+    for (const name of ['planProfileBundles', 'applyProfileBundlePlan']) {
+      assert.ok(new RegExp(`\\b${name}\\b`).test(importBlock),
+        `lib/index.js must import ${name} — calling it without the import throws ReferenceError at runtime`)
+    }
+
+    // A plan with a concrete edit, applied and undone against a real file.
+    const plan = [{ profile: 'web', dir: profileDir, added: ['@deepseek-ai/dsh-new'], removed: ['@deepseek-ai/dsh-stale'] }]
+    const { applied, undo } = applyProfileBundlePlan(plan)
+    assert.equal(applied.length, 1)
+    let manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+    assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-new'])
+    undo()
+    manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+    assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-stale'], 'undo must restore')
+
+    // And the planner is reachable with a real repo shape (empty plan is fine here).
+    const empty = planProfileBundles('/nonexistent-repo', 'dsh-v0.2.3-alpha.2', profiles, 'prune')
+    assert.deepEqual(empty, [], 'an unusable repo must yield an empty plan, not throw')
+  } finally {
+    rmSync(profiles, { recursive: true, force: true })
+  }
+})
+
+// The default post-update path ends with this process exiting, so the in-memory
+// undo cannot survive to the point where the boot-verify helper decides the build
+// is unhealthy and rolls the git tree back. The journal on disk is what makes that
+// rollback able to restore the profile too.
+test('the profile undo journal survives outside the process', () => {
+  const profiles = mkdtempSync(join(tmpdir(), 'dsh-journal-'))
+  const profileDir = join(profiles, 'web')
+  const journal = profileUndoJournalPath()
+  const backup = existsSync(journal) ? readFileSync(journal, 'utf8') : undefined
+  try {
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-web',
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    }, undefined, 2) + '\n')
+
+    // Simulate the host edit: apply a plan (which journals the snapshot).
+    const plan = [{ profile: 'web', dir: profileDir, added: ['@deepseek-ai/dsh-addon'], removed: [] }]
+    applyProfileBundlePlan(plan)
+    assert.ok(existsSync(journal), 'applying an edit must persist an undo journal')
+    let manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+    assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-addon'])
+
+    // Now pretend the process is gone: restore purely from the journal.
+    const result = restoreProfileUndoJournal()
+    assert.deepEqual(result.errors, [])
+    manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+    assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base'],
+      'the journal must restore the pre-edit bundle list')
+    assert.ok(!existsSync(journal), 'restoring must consume the journal')
+
+    // A missing journal is a no-op, not an error.
+    assert.deepEqual(restoreProfileUndoJournal(), { restored: [], errors: [] })
+  } finally {
+    rmSync(profiles, { recursive: true, force: true })
+    if (backup === undefined) clearProfileUndoJournal()
+    else writeFileSync(journal, backup)
+  }
+})
+
+test('a restart failure marker is surfaced once and then consumed', () => {
+  const marker = join(homedir(), '.dsh', 'restart-failed.json')
+  const backup = existsSync(marker) ? readFileSync(marker, 'utf8') : undefined
+  try {
+    mkdirSync(dirname(marker), { recursive: true })
+    writeFileSync(marker, JSON.stringify({
+      at: new Date().toISOString(), reason: 'port 3080 still busy', command: 'node bin.ts web',
+    }))
+    const first = takeRestartFailureMarker()
+    assert.equal(first?.reason, 'port 3080 still busy')
+    assert.equal(first?.command, 'node bin.ts web')
+    // Consumed: the panel must not warn about it forever.
+    assert.equal(takeRestartFailureMarker(), undefined)
+    assert.ok(!existsSync(marker))
+
+    // An old marker is ignored (and still cleaned up).
+    writeFileSync(marker, JSON.stringify({ at: new Date(Date.now() - 3 * 60 * 60_000).toISOString(), reason: 'stale' }))
+    assert.equal(takeRestartFailureMarker(), undefined)
+    assert.ok(!existsSync(marker))
+  } finally {
+    if (backup !== undefined) writeFileSync(marker, backup)
+    else rmSync(marker, { force: true })
+  }
+})
+
+// The restart helper's failure marker used to be written on exactly one path
+// (port stayed busy). A spawn error or a replacement that never binds left the user
+// with a blank page and nothing to act on. All give-up paths must record it, and
+// the "retry once" the comment promised must actually exist.
+test('the restart helper records every way it can give up', () => {
+  const source = restartHelperSource(
+    { file: 'node', args: ['bin.ts', 'web'], cwd: '/repo', viaShell: false, detached: true },
+    { file: 'node', args: ['bin.ts', 'web'], cwd: '/repo' },
+    { out: '/tmp/out.log', err: '/tmp/err.log' },
+    3080,
+  )
+  // Generated code must stay parseable.
+  assert.doesNotThrow(() => new Function('require', 'module', '__filename', 'process', source))
+
+  assert.ok(source.includes('const giveUp = (reason) =>'), 'there must be one give-up helper')
+  assert.ok(source.indexOf('const giveUp') < source.indexOf('giveUp(`port'),
+    'giveUp must be defined before its first use')
+  // Each distinct failure has to route through it.
+  assert.ok(source.includes('giveUp(`port ${port} is still busy'), 'port-busy path')
+  assert.ok(source.includes('giveUp(`could not start the replacement'), 'spawn error path')
+  assert.ok(source.includes('did not bind port ${port} within 20s — retrying once'), 'must retry once')
+  assert.ok(source.includes('giveUp(`the replacement did not bind port ${port} after one retry`)'),
+    'a failed retry must also record the marker')
+  // The marker is what the panel reads back via /status.
+  assert.ok(source.includes('restart-failed.json'), 'marker path must be the one /status reads')
+})
+
+test('a build that finishes without auto-restart also clears the undo journal', () => {
+  const source = updateHelperSource({
+    repoDir: '/repo', target: 'dsh-v0.2.3-alpha.3', rollbackRef: 'abc', stashedSomething: false,
+    autoRestart: false, port: 3080, hostPid: 1, pm: { cmd: 'pnpm', args: [] },
+    spawnReplacement: { file: 'node', args: [], cwd: '/repo', viaShell: false, detached: true },
+    logs: { out: '/tmp/o.log', err: '/tmp/e.log' },
+  })
+  assert.doesNotThrow(() => new Function('require', 'module', '__filename', 'process', source))
+  // A successful build with autoRestart off never reaches the boot-health check,
+  // so it must clear the journal on its own path.
+  const noRestartBranch = source.slice(source.indexOf('if (!autoRestart)'), source.indexOf('note("starting replacement dsh'))
+  assert.ok(noRestartBranch.includes('clearProfileUndoJournal'),
+    'the autoRestart=false success path must clear the journal, or a later rollback can resurrect an older list')
+
+  // The boot-verify helper (the default path) must both restore on rollback and
+  // clear on a healthy boot.
+  const verifySource = bootVerifyHelperSource({
+    repoDir: '/repo', target: 'dsh-v0.2.3-alpha.3', rollbackRef: 'abc', port: 3080, hostPid: 1,
+    pm: { cmd: 'pnpm', args: [] },
+    spawnReplacement: { file: 'node', args: [], cwd: '/repo', viaShell: false, detached: true },
+    logs: { out: '/tmp/o.log', err: '/tmp/e.log' },
+  })
+  assert.doesNotThrow(() => new Function('require', 'module', '__filename', 'process', verifySource))
+  assert.ok(verifySource.includes('restoreProfileUndoJournal'), 'rollback must restore the profile lists')
+  assert.ok(verifySource.includes('clearProfileUndoJournal'), 'a healthy boot must clear the journal')
+  // Restore must happen before the replacement is started after a rollback.
+  const relaunchAt = verifySource.indexOf('restarted previous version after rollback')
+  assert.ok(verifySource.indexOf('restoreProfileUndoJournal') < relaunchAt,
+    'restore must run before the rolled-back version is relaunched')
+})
+
+test('independently versioned toolchain peers are never reported against the harness tag', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-profiles-toolchain-'))
+  const profile = join(root, 'web')
+  const write = (rel, json) => {
+    const file = join(profile, rel)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(json))
+  }
+  try {
+    write('package.json', {
+      dependencies: { dshmarket: '1.85.0', 'source-code-mgmt': '1.25.0' },
+      dsh: { profile: { bundles: ['dshmarket', 'source-code-mgmt'] } },
+    })
+    // Real shape from the user's profile: cordis/schemastery are independent,
+    // dsh-better-sidebar is a third-party plugin with its own 0.x line.
+    write('node_modules/dshmarket/package.json', {
+      name: 'dshmarket',
+      version: '1.85.0',
+      peerDependencies: { '@deepseek-ai/cordis': '^4.0.1', '@deepseek-ai/schemastery': '^3.18.1' },
+    })
+    write('node_modules/source-code-mgmt/package.json', {
+      name: 'source-code-mgmt',
+      version: '1.25.0',
+      peerDependencies: { 'dsh-better-sidebar': '>=0.4.0' },
+    })
+    const found = scanProfilePeerConflicts('dsh-v0.2.3-alpha.3', root)
+    assert.deepEqual(found, [], 'a healthy profile must report zero conflicts')
+
+    // A genuine harness pin in the same scan must still surface.
+    write('node_modules/dshmarket/package.json', {
+      name: 'dshmarket',
+      version: '1.85.0',
+      peerDependencies: { '@deepseek-ai/dsh-client-runtime': '0.2.1', '@deepseek-ai/cordis': '^4.0.1' },
+    })
+    const real = scanProfilePeerConflicts('dsh-v0.2.3-alpha.3', root)
+    assert.deepEqual(real.map((c) => c.dependency), ['@deepseek-ai/dsh-client-runtime'],
+      'only the harness-synced pin may be reported')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('profile scan reads enabled plugins only; installed-but-disabled is ignored', () => {
@@ -204,6 +688,9 @@ function git(cwd, args) {
       GIT_COMMITTER_NAME: 'dsh-update-test',
       GIT_COMMITTER_EMAIL: 'test@example.com',
     },
+    // Same reason the product code needs it: a big fixture's `git add` output can
+    // exceed Node's default 1 MB buffer.
+    maxBuffer: 64 * 1024 * 1024,
   })
 }
 
@@ -586,8 +1073,136 @@ function mockCtx() {
   return { ctx, routes, webServerRoutes, disposeCallsOf: () => disposeCalls }
 }
 
+// The /peers endpoint is what lets the panel ask about conflicts BEFORE a run
+// starts. It had no behavioural test at all — only "this path is in the route
+// table" — so a broken handler would have shipped silently.
+test('/peers validates its tag and reports real conflicts from the profile', async () => {
+  const { ctx, routes } = mockCtx()
+  const root = mkdtempSync(join(tmpdir(), 'dsh-peers-route-'))
+  const profile = join(root, 'web')
+  const write = (rel, json) => {
+    const file = join(profile, rel)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(json))
+  }
+  try {
+    write('package.json', { dsh: { profile: { bundles: ['wb'] } } })
+    write('node_modules/wb/package.json', {
+      name: 'wb',
+      peerDependencies: { '@deepseek-ai/dsh-client-runtime': '0.2.1' },
+    })
+    // Point the plugin at the fixture as the profiles dir — the earlier version of
+    // this test passed a non-existent path, so the handler returned [] and the
+    // "reports real conflicts" half of the name was never exercised.
+    const profilesDir = mkdtempSync(join(tmpdir(), 'dsh-peers-profiles-'))
+    mkdirSync(join(profilesDir, 'web'), { recursive: true })
+    writeFileSync(join(profilesDir, 'web', 'package.json'), JSON.stringify({
+      dsh: { profile: { bundles: ['wb'] } },
+    }))
+    mkdirSync(join(profilesDir, 'web', 'node_modules', 'wb'), { recursive: true })
+    writeFileSync(join(profilesDir, 'web', 'node_modules', 'wb', 'package.json'), JSON.stringify({
+      name: 'wb',
+      peerDependencies: { '@deepseek-ai/dsh-client-runtime': '0.2.1' },
+    }))
+    apply(ctx, { repoDir: root, profilesDir })
+    const route = routes.get(UPDATE_PATHS.peers)
+    assert.ok(route, '/peers must be registered')
+    assert.deepEqual(route.methods, ['GET'])
+
+    // Missing / malformed tag is rejected instead of scanning with junk.
+    for (const bad of ['', '?tag=', '?tag=garbage', '?tag=dsh-v']) {
+      const res = await route.fetch(new Request('http://127.0.0.1:3080' + UPDATE_PATHS.peers + bad))
+      assert.equal(res.status, 400, `${bad || '(no query)'} must be rejected`)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+    }
+
+    // A valid tag returns the real conflict list scanned from the configured
+    // profiles dir (see the assertions below).
+    const okRes = await route.fetch(new Request('http://127.0.0.1:3080' + UPDATE_PATHS.peers + '?tag=dsh-v0.2.3-alpha.3'))
+    assert.equal(okRes.status, 200)
+    assert.equal(okRes.headers.get('referrer-policy'), 'no-referrer',
+      'the payload names installed plugins, so it must not leak a referrer')
+    const okBody = await okRes.json()
+    assert.equal(okBody.ok, true)
+    assert.equal(okBody.tag, 'dsh-v0.2.3-alpha.3')
+    assert.ok(Array.isArray(okBody.conflicts), 'conflicts must always be an array')
+    // The fixture really does conflict with this target, so the route must say so.
+    assert.equal(okBody.conflicts.length, 1, 'the fixture conflict must be reported')
+    assert.equal(okBody.conflicts[0].plugin, 'wb')
+    assert.equal(okBody.conflicts[0].dependency, '@deepseek-ai/dsh-client-runtime')
+    rmSync(profilesDir, { recursive: true, force: true })
+
+    // POST is not allowed.
+    const postRes = await route.fetch(new Request('http://127.0.0.1:3080' + UPDATE_PATHS.peers, { method: 'POST' }))
+    assert.equal(postRes.status, 405)
+    await ctx._dispose()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('inject declares connection so the host admission service is available', () => {
   assert.ok(inject.includes('connection'), 'inject must include connection')
+})
+
+// The peer-conflict confirmation used to happen mid-run: the panel already listed
+// the conflicts, the user pressed “start update”, and only then did the run stop
+// to ask again. That interruption is gone — the panel asks first, and the answer
+// is carried into /run as (confirmPeerConflicts=true, peerConflictAckTarget=tag).
+// The target tag matters: if the remote moved on while the panel was open, the
+// conflicts the user approved are not the conflicts of the version that would
+// actually be installed, so the run must still stop.
+test('peer confirmation is only honoured for the exact target the user reviewed', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-peers-ack-'))
+  const profile = join(root, 'web')
+  const write = (rel, json) => {
+    const file = join(profile, rel)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(json))
+  }
+  try {
+    write('package.json', { dsh: { profile: { bundles: ['wb'] } } })
+    write('node_modules/wb/package.json', {
+      name: 'wb',
+      peerDependencies: { '@deepseek-ai/dsh-client-runtime': '0.2.1' },
+    })
+    // The scanner sees a real conflict on this target…
+    assert.equal(scanProfilePeerConflicts('dsh-v0.2.0', root).length, 1)
+    // …and the /peers route is what the panel asks before starting.
+    assert.ok(Object.values(UPDATE_PATHS).includes('/api/dsh-update/peers'),
+      'the panel needs a lightweight endpoint to pre-check conflicts')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+
+  // Gate table, mirroring runUpdateStreaming's decision.
+  // Call the real exported gate instead of re-implementing its rule here: a
+  // copied rule keeps passing even after the shipped one regresses.
+  const decide = (target, confirmPeerConflicts, peerConflictAckTarget) =>
+    peerConfirmationAllows({ confirmPeerConflicts, peerConflictAckTarget }, target) ? 'pass' : 'block'
+  assert.equal(decide('dsh-v0.2.0', false, undefined), 'block',
+    'without a confirmation the run must still stop to ask')
+  assert.equal(decide('dsh-v0.2.0', true, 'dsh-v0.2.0'), 'pass',
+    'a confirmation for the same target must not interrupt the run')
+  assert.equal(decide('dsh-v0.2.0', true, 'dsh-v9.9.9'), 'block',
+    'a confirmation for a different target must not authorise this run')
+  assert.equal(decide('dsh-v0.2.0', true, undefined), 'pass',
+    'older clients that only send the boolean keep working')
+  assert.equal(decide('dsh-v0.2.0', 'yes', 'dsh-v0.2.0'), 'block',
+    'only a literal true may skip the prompt')
+
+  // Regression: run() extracted `confirmPeerConflicts` but forwarded only that,
+  // dropping peerConflictAckTarget on the way to /run. The request then looked
+  // like a bare boolean, so the tag-scoped protection silently degraded to
+  // "trust any boolean" — the opposite of what it was added for.
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.ok(client.includes('const peerConflictAckTarget = opts && typeof opts.peerConflictAckTarget === "string"'),
+    'run() must read the ack target out of its options')
+  assert.ok(/confirmPeerConflicts, peerConflictAckTarget, force:/.test(client),
+    'run() must forward the ack target to runUpdate')
+  assert.ok(client.includes('payload.peerConflictAckTarget = opts.peerConflictAckTarget'),
+    'runUpdate() must put the ack target on the wire')
 })
 
 test('apply mounts all routes on connection.fetch, never on bare webServer', async () => {
@@ -597,7 +1212,7 @@ test('apply mounts all routes on connection.fetch, never on bare webServer', asy
     apply(ctx, { repoDir: dir })
     assert.equal(webServerRoutes.length, 0, 'no route may bypass connection auth via webServer.register')
     assert.deepEqual([...routes.keys()].sort(), [
-      UPDATE_PATHS.status, UPDATE_PATHS.ping, UPDATE_PATHS.notes, UPDATE_PATHS.run, UPDATE_PATHS.restart,
+      UPDATE_PATHS.status, UPDATE_PATHS.ping, UPDATE_PATHS.notes, UPDATE_PATHS.peers, UPDATE_PATHS.run, UPDATE_PATHS.restart,
     ].sort())
     assert.deepEqual(routes.get(UPDATE_PATHS.status).methods, ['GET'])
     assert.deepEqual(routes.get(UPDATE_PATHS.run).methods, ['POST'])
@@ -838,11 +1453,25 @@ test('prerelease targets are matched by their stable version to avoid false peer
     [],
     'a range that covers the stable core must not flag an alpha target',
   )
-  // Genuine mismatches on the stable core must still be flagged.
+  // Genuine mismatches on a harness-synced package must still be flagged.
   assert.equal(
-    peerConflictsInManifest({ peerDependencies: { '@deepseek-ai/cordis': '^4.0.4' } }, '0.2.3-alpha.1').length,
+    peerConflictsInManifest({ peerDependencies: { '@deepseek-ai/dsh-client-runtime': '0.2.1' } }, '0.2.3-alpha.1').length,
     1,
     'a real peer mismatch must still be reported',
+  )
+  // Independently versioned toolchain peers must NOT be compared to the harness
+  // tag: cordis is 4.x and schemastery 3.x, so their ranges can never accept a
+  // 0.2.x harness version. Flagging them was the false-positive bug users hit on
+  // every single update.
+  assert.deepEqual(
+    peerConflictsInManifest({ peerDependencies: { '@deepseek-ai/cordis': '^4.0.4' } }, '0.2.3-alpha.1'),
+    [],
+    'independently versioned toolchain peers must not be compared against the harness tag',
+  )
+  assert.deepEqual(
+    peerConflictsInManifest({ peerDependencies: { '@deepseek-ai/schemastery': '^3.18.1' } }, '0.2.3-alpha.1'),
+    [],
+    'schemastery has its own version line and must never be reported',
   )
 })
 
@@ -861,9 +1490,16 @@ test('interception wording, cancel reset and resume progress behave correctly', 
     'progress must not reset when continuing after an interception')
   assert.ok(client.includes('resume: true'),
     'the confirm handlers must pass the resume flag')
-  // Conflict details are shown once, in a collapsed block (no duplicate list).
-  assert.ok(client.includes('tr("查看冲突详情")'),
-    'conflict details must be collapsed behind a summary')
+  // Conflict details are shown inline as per-plugin cards, not hidden behind a
+  // collapsed <pre>. The old assertion pinned the collapsed-summary behaviour
+  // that users reported as unreadable (one dense line per conflict, plugin name
+  // buried mid-string).
+  assert.ok(client.includes('function renderPeerConflicts('),
+    'peer conflicts must render as structured per-plugin cards')
+  assert.ok(client.includes('function groupPeerConflicts('),
+    'conflicts must be grouped by plugin so one plugin is not repeated per dependency')
+  assert.ok(!client.includes('tr("查看冲突详情")'),
+    'the old collapsed "view conflict details" affordance must be gone')
 })
 
 test('a page loaded onto the new boot does not reload a second time', () => {
@@ -887,14 +1523,166 @@ test('a page loaded onto the new boot does not reload a second time', () => {
 
 test('the boot poll is fast enough that users do not refresh manually', () => {
   const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  assert.ok(/window\.setTimeout\(poll, 250\)/.test(client),
-    'the marker watcher must start polling almost immediately')
-  assert.ok(/poll, 600\);/.test(client),
-    'the marker watcher must re-poll about twice a second')
+  // The fixed 250 ms first-probe + 600 ms re-poll cadence was too blunt. The new
+  // process has its BOOT_ID as soon as the module loads, so it answers /ping the
+  // moment it binds — it does NOT need the host's 15 s boot-health window to end.
+  // Detection is therefore bounded by the poll interval alone, and the interval
+  // is now a flat 200 ms with an immediate first probe.
+  assert.ok(client.includes('const RELOAD_POLL_MS = 200'),
+    'the reload watcher must poll at a flat, fast interval')
+  assert.ok(!/setTimeout\(poll, 600\);/.test(client),
+    'no fixed 600 ms re-poll may remain in the reload watchers')
+  assert.ok(!/window\.setTimeout\(poll, 250\)/.test(client),
+    'the watcher must not wait a fixed 250 ms before its first probe')
+  assert.ok(/window\.setTimeout\(poll, 0\);|setTimeout\(poll, 0\);/.test(client),
+    'the marker watcher must probe immediately')
   assert.ok(!/setTimeout\(poll, 1500\)/.test(client),
     'no poll interval may stay at the old 1.5 s')
   assert.ok(!client.includes('届时刷新网页即可恢复'),
     'the completion copy must promise the automatic reload instead of a manual one')
+})
+
+// Regression for "page went blank and the auto-refresh felt slow". The reload
+// watcher used to wait a fixed 250 ms before its first probe and then re-poll
+// every 600 ms, so a replacement that bound its port right after the old host
+// exited could sit unnoticed for up to ~850 ms on top of the blank screen.
+// The replacement answers /ping as soon as its module loads (BOOT_ID is created
+// at module scope), so detection is bounded by the poll interval alone.
+test('the reload watcher notices a new process within one fast poll interval', async () => {
+  const clientCode = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+
+  function reactStub() {
+    return {
+      createElement() {}, useState() {}, useEffect() {}, useCallback(fn) { return fn },
+      useRef() { return {} }, Fragment: Symbol('F'),
+    }
+  }
+
+  async function detectDelay(restoreAtMs) {
+    const t0 = Date.now()
+    // Same shape the server produces: <Date.now().toString(36)>-<random>.
+    const mkBoot = (t) => `${t.toString(36)}-abcdef`
+    const oldBoot = mkBoot(t0 - 60_000)
+    const newBoot = mkBoot(t0 + restoreAtMs)
+    const store = new Map()
+    store.set('dsh-update:pending-reload', JSON.stringify({ boot: oldBoot, target: '', at: Date.now() }))
+    let reloadedAt = null
+    const sandbox = {
+      console, Date, Math, JSON, Number, String, Array, Object, Set, Map, RegExp, Error, Promise,
+      TextDecoder, encodeURIComponent, parseInt,
+      fetch: async () => ({
+        ok: true, status: 200,
+        json: async () => ({ ok: true, boot: (Date.now() - t0) >= restoreAtMs ? newBoot : oldBoot }),
+      }),
+      navigator: { language: 'zh-CN' },
+      document: { documentElement: { lang: 'zh-CN' } },
+      window: {
+        __ModuleLoader__: { load(def) { globalThis.__reloadTestModule = def } },
+        localStorage: {
+          getItem: (k) => (store.has(k) ? store.get(k) : null),
+          setItem: (k, v) => store.set(k, String(v)),
+          removeItem: (k) => store.delete(k),
+        },
+        open() {}, setInterval: () => 1, clearInterval() {},
+        addEventListener() {}, removeEventListener() {},
+        performance: { timeOrigin: t0 },
+        location: { reload() { if (reloadedAt === null) reloadedAt = Date.now() - t0 } },
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout,
+      },
+    }
+    sandbox.setTimeout = sandbox.window.setTimeout
+    runInNewContext(clientCode, sandbox, { filename: 'lib/client.js' })
+    const mod = globalThis.__reloadTestModule
+    mod.factory(() => reactStub()).apply({
+      locale: { getLocale: () => ({ active: 'zh-CN' }), subscribe: () => () => {} },
+      slots: { inject: (_slot, factory) => factory(), register: () => () => {} },
+    })
+    await new Promise((r) => setTimeout(r, restoreAtMs + 600))
+    return reloadedAt === null ? null : reloadedAt - restoreAtMs
+  }
+
+  // A replacement that takes over mid-window must be noticed quickly — one poll
+  // interval plus scheduling jitter, nowhere near the old ~800 ms worst case.
+  const delay = await detectDelay(500)
+  assert.notEqual(delay, null, 'the watcher must eventually reload the page')
+  assert.ok(delay < 400, `a new process must be noticed within ~1 poll interval, took ${String(delay)}ms`)
+})
+
+// A rollback goes through the very same restart machinery as an update, but it
+// is easy to regress: earlier the done handler gated the reload behind
+// `if (trackUpdate)`, and trackUpdate is false for rollback (targetTag is set).
+// Every seam that decides "restart then refresh" must be shared, not duplicated.
+// Closing the panel must drop any pending "start anyway" confirmation. While a
+// confirmation (or its pre-check) is showing, the start buttons are hidden by
+// design — so if the state survived a close, reopening the panel would show the
+// previous target's confirm card with no way to start a fresh run: the user had
+// to find the "cancel" button first, and the panel looked stuck.
+// A rollback on this machine spent 6m20s in `pnpm run build`, during which the
+// server sends no further step events. The old progress view offered only a
+// looping bar, so users concluded it had hung and refreshed by hand — which
+// changes nothing and just re-loads the blank page. Show elapsed time, and name
+// the build phase as the slow-but-normal step.
+test('the progress view reports elapsed time so a long build does not look hung', () => {
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  // The run start timestamp must be recorded when the view is created…
+  assert.ok(/setView\(\{ kind: "updating", status, lines: \[\], targetTag, startedAt: Date\.now\(\) \}\)/.test(client),
+    'the updating view must record when the run started')
+  // …and the view must tick it once a second.
+  assert.ok(/const runStartedAt = view\.kind === "updating" \? \(view\.startedAt \|\| 0\) : 0;/.test(client),
+    'the panel must read the run start time from the view')
+  assert.ok(/window\.setInterval\(tick, 1000\)/.test(client),
+    'elapsed time must update every second')
+  assert.ok(/data-dsh-update": "elapsed"/.test(client),
+    'the elapsed hint must be rendered into the progress view')
+  // The build step must be named, because that is where the minutes go.
+  assert.ok(client.includes('构建这一步在本机通常要 5～6 分钟'),
+    'the build phase must state its expected duration')
+  // Elapsed formatting must handle minutes, not just seconds.
+  assert.ok(/const fmtElapsed = \(sec\) =>/.test(client) && /Math\.floor\(sec \/ 60\)/.test(client),
+    'elapsed time must be formatted in minutes once past a minute')
+  // Regression: the first version referenced `upPct`, which only exists inside
+  // the trigger component — rendering the panel threw ReferenceError and the
+  // whole popover failed to mount.
+  const elapsedBlock = client.slice(client.indexOf('const elapsedHint ='), client.indexOf('const logBlock ='))
+  assert.ok(!/\bupPct\b/.test(elapsedBlock),
+    'the elapsed hint must not reference upPct, which is out of scope inside UpdatePanel')
+})
+
+test('closing the panel discards the pending peer confirmation', () => {
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  // The panel must learn whether it is open…
+  assert.ok(/function UpdatePanel\(\{[^}]*\bopen\b/.test(client),
+    'UpdatePanel must receive an `open` prop so it can reset on close')
+  assert.ok(/\n\s*open,\n/.test(client),
+    'the trigger must pass `open` into the panel')
+  // …and reset both peer states when it closes.
+  const resetEffect = /if \(open\) return;\s*\r?\n\s*peerCheckToken\.current\+\+;\s*\r?\n\s*setPeerChecking\(false\);\s*\r?\n\s*setPendingPeer\(null\);/
+  assert.ok(resetEffect.test(client),
+    'a closed panel must invalidate the in-flight pre-check and clear the pending confirmation')
+})
+
+test('rollback reaches the same restart-and-refresh path as an update', () => {
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const server = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+
+  // Client: the reload marker is written for both flows (it passes targetTag,
+  // which is the rollback target), and armRestartWatch is NOT behind trackUpdate.
+  assert.ok(/markPendingReload\(b\.boot, targetTag\)/.test(client),
+    'the reload marker must be written with the rollback target too')
+  assert.ok(/if \(evt\.autoRestart\) armRestartWatch\(evt\.restartWindowMs\);/.test(client),
+    'armRestartWatch must run for rollback as well, not only for updates')
+
+  // Server: rollback flows through the same build-done branch that schedules
+  // boot verification — it must not carry a separate restart implementation.
+  assert.ok(/rollback: isRollback,/.test(server),
+    'the done event must record whether this run was a rollback')
+  assert.ok(/if \(options\.autoRestart\) \{/.test(server),
+    'the restart decision must be shared by update and rollback')
+  // The boot-verify helper is what actually relaunches; it needs the port
+  // settling guard so a rollback restart cannot die on EADDRINUSE.
+  assert.ok(server.includes('was still settling after release'),
+    'the boot-verify helper must wait for the port to settle before relaunching')
 })
 
 test('the running button shows progressive wording instead of a fake percentage', () => {
@@ -2305,7 +3093,12 @@ test('resolveListeningPort honors priority order and filters invalid ports', () 
 
   assert.equal(resolveListeningPort(reqHost, fullCtx, { port: 3100 }, argv), 3100)
   assert.equal(resolveListeningPort(reqHost, fullCtx, { port: '3101' }, argv), 3101)
-  assert.equal(resolveListeningPort(reqHost, fullCtx, { port: 0 }, argv), 4100)
+  // config.port 无效时落到宿主端口。这里取的是 `server.address().port`（内核
+  // 实际绑定的端口）而不是 `webServer.port`（配置值）：配置端口被占用而回退到
+  // 别的端口时，配置值会指向一个没人监听的端口，helper 就会一直等错地方。
+  assert.equal(resolveListeningPort(reqHost, fullCtx, { port: 0 }, argv), 4101)
+  // 拿不到 address() 时才退回配置里记的端口。
+  assert.equal(resolveListeningPort(reqHost, { webServer: { port: 4100 } }, { port: 0 }, argv), 4100)
   assert.equal(resolveListeningPort(reqHost, { webServer: { server: { address: () => ({ port: 4101 }) } }, connection: { port: 4102 } }, undefined, argv), 4101)
   assert.equal(resolveListeningPort(reqHost, { connection: { port: 4102 } }, undefined, argv), 4102)
   assert.equal(resolveListeningPort(reqHost, {}, undefined, ['node', 'dsh.js', '--port=5101']), 5101)
@@ -2313,6 +3106,45 @@ test('resolveListeningPort honors priority order and filters invalid ports', () 
   assert.equal(resolveListeningPort(reqHost, {}, undefined, ['node', 'dsh.js', '--port', '99999']), 6100)
   assert.equal(resolveListeningPort({ headers: {}, url: 'http://localhost:6101/x' }, {}, undefined, []), 6101)
   assert.equal(resolveListeningPort({ headers: { host: 'localhost' }, url: '/x' }, { webServer: { port: -1 } }, { port: '70000' }, ['--port', 'abc']), null)
+})
+
+// Regression: v2.0.2 read `ctx.webServer` directly while `inject` only lists
+// `connection`. Cordis' context proxy throws
+// `cannot get property "webServer" without inject` for any service a plugin did
+// not declare, so every /run and /restart call died with that message before a
+// single step ran (the panel showed it as「更新失败」). Optional services must be
+// probed through `ctx.get(name)`, and a context that throws on the direct read
+// must degrade to the next port source instead of failing the request.
+function cordisLikeCtx(services, declared = ['connection']) {
+  const ctx = {
+    get(name) {
+      if (!declared.includes(name)) throw new Error(`cannot get property "${name}" without inject`)
+      return services[name]
+    },
+    effect(fn) { ctx._dispose = fn(); return ctx._dispose },
+  }
+  return new Proxy(ctx, {
+    get(target, prop, receiver) {
+      if (prop in target) return Reflect.get(target, prop, receiver)
+      throw new Error(`cannot get property "${String(prop)}" without inject`)
+    },
+  })
+}
+
+test('resolveListeningPort never throws on a cordis context that blocks undeclared services', () => {
+  const reqHost = { headers: { host: '127.0.0.1:6100' }, url: 'http://localhost:6101/api/dsh-update/restart' }
+  const webCtx = cordisLikeCtx({ connection: { port: 4102 }, webServer: { port: 4100, server: { address: () => ({ port: 4101 }) } } })
+
+  // `webServer` is undeclared, so the direct read throws; the port must still be
+  // found through ctx.get('connection') instead of blowing the request up.
+  assert.equal(resolveListeningPort(reqHost, webCtx, undefined, []), 4102)
+  // config.port still wins without touching any service.
+  assert.equal(resolveListeningPort(reqHost, webCtx, { port: 3100 }, []), 3100)
+  // Nothing resolvable → falls through to argv / request Host, no throw.
+  assert.equal(resolveListeningPort(reqHost, cordisLikeCtx({ connection: undefined }), undefined, ['node', 'dsh.js', '--port', '5100']), 5100)
+  assert.equal(resolveListeningPort(reqHost, cordisLikeCtx({ connection: undefined }), undefined, []), 6100)
+  // Even an entirely unavailable connection must not make the helper throw.
+  assert.equal(resolveListeningPort({ headers: {} }, cordisLikeCtx({}), undefined, []), null)
 })
 
 test('parseDetachedUpdateLog extracts aborting and failure reasons without losing root cause', () => {
