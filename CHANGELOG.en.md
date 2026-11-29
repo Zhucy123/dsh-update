@@ -6,7 +6,26 @@ This plugin follows [semver](https://semver.org/) and is independent of DSH's `d
 
 > **npm package name**: `@zhucy123/dsh-update` (when it was published on 2026-09-02, the bare name `dsh-update` had already been registered by a third party as a 1.3KB placeholder shell package, so the scoped name was adopted; the plugin ID and the `/api/dsh-update/*` route prefix are still `dsh-update`, and the historical command in the v1.2.0 entry below is for illustration only).
 
-## v2.0.3 (current)
+## v2.0.4 (current)
+
+A code-review pass over v2.0.3: **a time tax paid on every update**, **a miss that silently took three MCP servers offline after an update**, plus two pieces of dead code / a misplaced doc block and one test defect that made `npm test` fail on a clean checkout. Tests grew from 89 to **91**.
+
+### Critical fix
+
+- **Every update wasted 23 seconds before doing anything**: `planProfileBundles` ran one `git grep` plus one `git show` per bundle name in the profile. On the real repo (400+ workspace packages, 67 bundles) that measured **23.1s**, and it runs synchronously between `/run`'s two gates — the user pressed "start update" and watched the first step sit there. Now: one `git grep -n '"name":'` per revision builds a `package name → manifest path` index that is cached; candidate manifests are read in a single `git cat-file --batch`; and `rev → SHA` resolution is cached too (the plan runs twice, prune and enable, and every bundle used to re-resolve it — process spawns alone accounted for 3.8s). Measured **23.1s → 0.57s** (prune 338ms + enable 234ms)
+
+### Pre-check blind spot
+
+- **The package that actually breaks plugins was never reported**: `scanProfilePeerConflicts` only read enabled bundles' OWN `peerDependencies`. What broke this time was a dependency chain: `dsh-experimental-computer-use-cua-driver-native`'s plain `dependencies` pin `@deepseek-ai/dsh-mcp-client` to exactly `0.2.3-alpha.2`, which in turn pins 14 peers to that version. After updating to alpha.3 the chain was untouched, so on boot DSH wrote `disabling profile plugin row` for every row resolving to the stale `mcp-client` (three MCP servers here: blender / openmotion / unreal) while the update itself reported success. Added `pinnedHarnessPackages()`: it scans the profile manifest for `@deepseek-ai/dsh*` dependencies **pinned to an exact version** — `pnpm install` floats `^`/`~` ranges to the new version but never moves an exact pin, so the package stays old after a successful update. Only the root cause is reported (a transitive copy of the same package would be reported too, which ballooned to 22 near-duplicate lines on the real profiles), and those entries are worded differently on the conflict cards
+
+### Cleanup and tests
+
+- **Two dead functions removed**: `pruneProfileBundlesForTarget` / `enableProfileBundlesForTarget` were imported but never called, and carry **no undo** (what actually runs is `planProfileBundles` + `applyProfileBundlePlan` with its journal snapshot). Two overlapping write paths for the same file was a latent hazard
+- **Two misplaced doc blocks moved**: `disappearingProfileBundles`'s documentation sat above `missingProfileBundles`
+- **Two tests that always failed on a clean checkout are fixed**: `profile writes keep the original file mode` asserted `mode === 0o644`, but Windows has no POSIX permission bits (`statSync` always reports `0o666`); `closing the panel discards the pending peer confirmation` hardcoded `\n` in its regex while `.gitattributes` forces CRLF in the working tree. The former now **captures the real mode first and compares against it** (it still catches the genuine regression, a write that tightens the file to 0600); the latter normalizes line endings after reading
+- **2 new regressions**: one covers "exact pin in the manifest while the plugin's own peers are fine" (and that a pin equal to the target is not reported); one drives a 200-package repo to prove the plan stays both fast and correct (an empty index silently yields zero bundles — the bug this release fixes)
+
+## v2.0.3
 
 A round of fixes driven by real usage: from "updating errors out immediately" all the way to "the screen stays blank too long after a rollback". Four problem areas and 11 points from third-party review, all covered by behavioural tests. **Compatibility note**: from this release the plugin aligns a profile's `dsh.profile.bundles` with the target version automatically (automatic pruning only — it never enables anything on its own).
 

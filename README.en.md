@@ -8,7 +8,7 @@
 
 Upgrade DSH with one click in the sidebar — no more typing out a string of git and pnpm commands.
 
-[![Version](https://img.shields.io/badge/version-2.0.3-4f8cff)](CHANGELOG.en.md)
+[![Version](https://img.shields.io/badge/version-2.0.4-4f8cff)](CHANGELOG.en.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#compatibility)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#installation)
@@ -135,7 +135,7 @@ The dangerous part of an update is not failing to fetch — it is ending up with
 | Gate | Blocks | How to release it |
 |---|---|---|
 | **Required paths** | The target tag is missing `packages/client/ui-context-menu/package.json` (which provides `contextMenus`) — after checkout the web UI sits at `Failed to load plugins` | Click "Check out anyway" in the panel, or set `allowMissingRequiredPaths: true`; `requiredPaths: []` turns the check off entirely |
-| **Peer conflicts** | Enabled plugins' harness / dsh `peerDependencies` don't cover the target version (WorkBuddy-style pins). Scans only enabled bundles in `dsh.profile.bundles` (including symlink / Junction plugin directories), supports standard npm semver ranges (including whitespace-separated operators and hyphen ranges), and cross-checks prereleases against their stable version to avoid false positives. Only packages on the harness version line are compared (`@deepseek-ai/dsh-*` etc.); independently versioned peers such as `cordis` and `schemastery` are not | Pre-checked in the panel (grouped per plugin) when you press "start update", so a run is never interrupted halfway; can be set to `block` / `ignore` |
+| **Peer conflicts** | Enabled plugins' harness / dsh `peerDependencies` don't cover the target version (WorkBuddy-style pins). Scans only enabled bundles in `dsh.profile.bundles` (including symlink / Junction plugin directories), supports standard npm semver ranges (including whitespace-separated operators and hyphen ranges), and cross-checks prereleases against their stable version to avoid false positives. Only packages on the harness version line are compared (`@deepseek-ai/dsh-*` etc.); independently versioned peers such as `cordis` and `schemastery` are not. It also inspects the profile manifest for `@deepseek-ai/dsh*` dependencies **pinned to an exact version** — ranges (`^`/`~`) float to the new version on install while an exact pin never moves, so the package stays old and DSH disables the plugin rows that need it on boot | Pre-checked in the panel (grouped per plugin) when you press "start update", so a run is never interrupted halfway; can be set to `block` / `ignore` |
 | **Leftover lib/** | A `lib/` directory gitignored by an older version survives on disk after the new tag deletes that package (the classic case: an old `ui-context-menu/lib` keeps injecting `contextMenus`) | Automatic: deletes only the `lib/` of packages that exist in the old tree but not the new one, under the whitelisted top-level dirs (`packages/`, `apps/`) |
 | **Startup log** | The build succeeded but the log after restart contains `did not activate` / `Failed to load plugins` | Automatic rollback, no intervention needed |
 
@@ -344,21 +344,21 @@ dsh plugin --profile web add link:$(pwd)
 ```
 
 ```
-lib/index.js                3421 lines  host side: API routes, update/rollback pipeline, stash, boot health check, HTTP CONNECT tunnel
-lib/client.js               2329 lines  browser side: sidebar button, popover, i18n (classic script, no build)
-lib/safety.js                774 lines  pure functions: repo identity check, tag comparison, peer conflicts, path whitelist, secret redaction, env cleanup
-test/update-safety.test.mjs 2753 lines  69 tests
+lib/index.js                3697 lines  host side: API routes, update/rollback pipeline, stash, boot health check, HTTP CONNECT tunnel
+lib/client.js               2667 lines  browser side: sidebar button, popover, i18n (classic script, no build)
+lib/safety.js               1421 lines  pure functions: repo identity check, tag comparison, peer conflicts, path whitelist, secret redaction, env cleanup
+test/update-safety.test.mjs 3683 lines  91 tests
 icon.svg                      18 lines  plugin icon (128 grid)
 ```
 
 ```bash
 node --test test/*.test.mjs
-# ℹ tests 69 · pass 69 · fail 0
+# ℹ tests 91 · pass 91 · fail 0
 ```
 
-Note: `revision check and orphan lib deletion use a real git tree` requires creating a symlink — on Windows without Developer Mode enabled, `symlinkSync` throws `EPERM`, so it probes capability and skips automatically (68 pass / 1 skipped) rather than failing; with symlink permission or on Unix-like systems all 69 tests pass.
+Note: `revision check and orphan lib deletion use a real git tree` requires creating a symlink — on Windows without Developer Mode enabled, `symlinkSync` throws `EPERM`, so it probes capability and skips automatically (90 pass / 1 skipped) rather than failing; with symlink permission or on Unix-like systems all 91 tests pass.
 
-Several of the 69 are **runtime behavior tests** — they spawn real git subprocesses, run a rollback meant to fail, spin up a local proxy to exercise the HTTP `CONNECT` tunnel, and verify async helper spawn failures and SSE streams on Fetch routes — not regexes over source:
+Several of the 91 are **runtime behavior tests** — they spawn real git subprocesses, run a rollback meant to fail, spin up a local proxy to exercise the HTTP `CONNECT` tunnel, and verify async helper spawn failures and SSE streams on Fetch routes — not regexes over source:
 
 ```
 runUpdateStreaming resolves and closes the stream on a non-git directory
@@ -395,7 +395,7 @@ The repo standardizes on `* text=auto eol=crlf`: stored as LF inside the repo, c
 
 ## Version history
 
-Currently **v2.0.3**. See [CHANGELOG.en.md](CHANGELOG.en.md) for the full per-version history.
+Currently **v2.0.4**. See [CHANGELOG.en.md](CHANGELOG.en.md) for the full per-version history.
 
 ## Privacy
 

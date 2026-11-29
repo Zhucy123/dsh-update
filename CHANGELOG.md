@@ -6,7 +6,26 @@
 
 > **npm 包名**:`@zhucy123/dsh-update`(2026-09-02 发布时,裸名 `dsh-update` 已被第三方注册为 1.3KB 占位空壳包,故采用 scoped 名;插件 ID 与 `/api/dsh-update/*` 路由前缀仍为 `dsh-update`,下方 v1.2.0 条目中的历史命令仅作说明)。
 
-## v2.0.3(当前)
+## v2.0.4(当前)
+
+针对 v2.0.3 的一次代码审查修复：**一个每次更新都会付的时间税**、**一个让三个 MCP 服务在更新后静默失效的漏报**，外加两处死代码/文档错位和一处让 `npm test` 在干净检出下必红的测试缺陷。测试由 89 条扩充至 **91 条**。
+
+### 致命修复
+
+- **每次开始更新前先白等 23 秒**：`planProfileBundles` 为 profile 里**每个** bundle 名称单独跑一次 `git grep` + 一次 `git show`，真实仓库（400+ 工作区包、67 个 bundle）实测 **23.1 秒**，而它在 `/run` 的两个闸门之间同步执行，用户点完「开始更新」就一直停在第一个步骤上。现在改为：每个 revision 只跑一次 `git grep -n '"name":'` 建「包名 → 清单路径」索引并缓存；候选清单用一次 `git cat-file --batch` 全部读完；`rev → SHA` 的解析也缓存（plan 要跑 prune、enable 两遍，之前每个 bundle 都要解析一次，光进程开销就占 3.8 秒）。实测 **23.1 秒 → 0.57 秒**（prune 338ms + enable 234ms）
+
+### 预检漏报
+
+- **更新前看不到真正会让插件失效的那个包**：`scanProfilePeerConflicts` 只读**已启用 bundle 自己的** `peerDependencies`。但这次真正出事的是依赖链：`dsh-experimental-computer-use-cua-driver-native` 的普通 `dependencies` 把 `@deepseek-ai/dsh-mcp-client` 精确钉在 `0.2.3-alpha.2`，而它又钉住 14 个同版本 peer。更新到 alpha.3 后这条链原封不动，DSH 启动时把解析到旧 `mcp-client` 的三行（blender / openmotion / unreal 三个 MCP）全部 `disabling profile plugin row`，而更新本身报告 success。新增 `pinnedHarnessPackages()`：扫描 profile manifest 里**被精确版本钉死**的 `@deepseek-ai/dsh*` 依赖——`pnpm install` 会把 `^`/`~` 浮动到新版本，但精确钉死不会动，装完仍是旧版。只报根因（同一包的传递副本会连带报一遍，实际曾膨胀到 22 条近乎重复），冲突卡片里这类条目单独措辞
+
+### 清理与测试
+
+- **删掉两个死函数**：`pruneProfileBundlesForTarget` / `enableProfileBundlesForTarget` 被 import 却从未调用，且**不带 undo**（真正在用的是带 journal 快照的 `planProfileBundles` + `applyProfileBundlePlan`）。两条语义重叠的写路径并存是隐患，一并移除
+- **归位两段 JSDoc**：`disappearingProfileBundles` 的文档错挂在 `missingProfileBundles` 上方
+- **修掉干净检出下必红的两个用例**：`profile writes keep the original file mode` 断言 `mode === 0o644`，但 Windows 没有 POSIX 权限位（`statSync` 恒为 `0o666`）；`closing the panel discards the pending peer confirmation` 的正则硬编码 `\n`，而 `.gitattributes` 强制工作树 CRLF。前者改为**先取真实 mode 再比较**（仍能抓到「写入把文件收紧成 0600」的真回归），后者在读文件后归一化行尾
+- **新增 2 条回归**：一条覆盖「manifest 精确钉死、但插件自身 peer 无冲突」的场景（并验证钉的版本等于目标时不报），一条用 200 个包的仓库验证 plan 既快又准（空索引会静默返回 0 个 bundle，正是本次修掉的 bug）
+
+## v2.0.3
 
 以真实使用反馈为线索的一轮修复：从「更新直接报错」一路排查到「回退后空白屏太久」。共四组问题、11 项第三方审查意见，全部带行为测试。**兼容性提醒**：本次改动开始会按目标版本自动对齐 profile 的 `dsh.profile.bundles`（只自动清理，不自动启用）。
 

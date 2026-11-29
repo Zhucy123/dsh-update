@@ -8,7 +8,7 @@
 
 在侧栏点一下就能升级 DSH，不用再手敲一串 git 和 pnpm 命令。
 
-[![Version](https://img.shields.io/badge/version-2.0.3-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.4-4f8cff)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#兼容性)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#安装)
@@ -133,7 +133,7 @@ pnpm install → pnpm run clean → pnpm run build
 | 闸门 | 拦什么 | 怎么放开 |
 |---|---|---|
 | **必需路径** | 目标 tag 里没有 `packages/client/ui-context-menu/package.json`（提供 `contextMenus`）——检出后 Web UI 会停在 `Failed to load plugins` | 面板上点「仍要检出」，或设 `allowMissingRequiredPaths: true`；`requiredPaths: []` 直接关掉 |
-| **Peer 冲突** | **已启用**插件的 harness / dsh `peerDependencies` 罩不住目标版本（WorkBuddy 一类钉版本）。只扫 `dsh.profile.bundles` 里启用的插件（支持软链接 / Junction 安装的插件目录）；支持标准 npm semver 范围（含空白分隔操作符与连字符范围），prerelease 目标按其稳定版二次确认避免误报。只比较与 harness 同版本线的包（`@deepseek-ai/dsh-*` 等），`cordis`、`schemastery` 这类独立版本线的 peer 不参与比较 | 点「开始更新」时先在面板内预检并按插件分组列出，你确认后才执行，不会在更新途中打断；可改 `block` / `ignore` |
+| **Peer 冲突** | **已启用**插件的 harness / dsh `peerDependencies` 罩不住目标版本（WorkBuddy 一类钉版本）。只扫 `dsh.profile.bundles` 里启用的插件（支持软链接 / Junction 安装的插件目录）；支持标准 npm semver 范围（含空白分隔操作符与连字符范围），prerelease 目标按其稳定版二次确认避免误报。只比较与 harness 同版本线的包（`@deepseek-ai/dsh-*` 等），`cordis`、`schemastery` 这类独立版本线的 peer 不参与比较。此外还会检查 profile 清单里被**精确版本钉死**的 `@deepseek-ai/dsh*` 依赖——范围（`^`/`~`）会被 install 浮动到新版，精确钉死不会，装完仍是旧版，会让依赖它的插件行在启动时被禁用 | 点「开始更新」时先在面板内预检并按插件分组列出，你确认后才执行，不会在更新途中打断；可改 `block` / `ignore` |
 | **残留 lib/** | 旧版本 gitignore 的 `lib/` 在包目录被新 tag 删掉后仍留在磁盘（典型：旧 `ui-context-menu/lib` 继续注入 `contextMenus`） | 自动处理：只删白名单根目录（`packages/`、`apps/`）下「旧树有、新树没有」的包的 `lib/` |
 | **启动日志** | 构建成功但重启后日志出现 `did not activate` / `Failed to load plugins` | 自动回滚，不需要你干预 |
 
@@ -344,21 +344,21 @@ dsh plugin --profile web add link:$(pwd)
 ```
 
 ```
-lib/index.js                3421 行  host 端：API 路由、更新/回退管线、stash、启动健康检查、HTTP CONNECT 代理隧道
-lib/client.js               2329 行  浏览器端：侧栏按钮、浮层、i18n（classic script，无构建）
-lib/safety.js                774 行  纯函数：仓库身份校验、tag 比较、peer 冲突、路径白名单、凭据脱敏、环境清理
-test/update-safety.test.mjs 2753 行  69 条测试
+lib/index.js                3697 行  host 端：API 路由、更新/回退管线、stash、启动健康检查、HTTP CONNECT 代理隧道
+lib/client.js               2667 行  浏览器端：侧栏按钮、浮层、i18n（classic script，无构建）
+lib/safety.js               1421 行  纯函数：仓库身份校验、tag 比较、peer 冲突、路径白名单、凭据脱敏、环境清理
+test/update-safety.test.mjs 3683 行  91 条测试
 icon.svg                      18 行  插件图标（128 网格）
 ```
 
 ```bash
 node --test test/*.test.mjs
-# ℹ tests 69 · pass 69 · fail 0
+# ℹ tests 91 · pass 91 · fail 0
 ```
 
-其中 `revision check and orphan lib deletion use a real git tree` 这条用例需要创建符号链接——在未开启开发者模式的 Windows 上因无 symlink 权限会通过能力探测自动 skip（此时为 68 pass / 1 skipped），并非用例损坏；开启权限或类 Unix 环境实测为 69 条全部通过。
+其中 `revision check and orphan lib deletion use a real git tree` 这条用例需要创建符号链接——在未开启开发者模式的 Windows 上因无 symlink 权限会通过能力探测自动 skip（此时为 90 pass / 1 skipped），并非用例损坏；开启权限或类 Unix 环境实测为 91 条全部通过。
 
-69 条里有若干条是**运行时行为测试**（真的起 git 子进程、真的跑一次注定失败的回滚、真的起本地代理验证 HTTP `CONNECT` 隧道与 Fetch route 的 SSE 流、验证异步 helper 启动失败不杀宿主等），不只是源码正则：
+91 条里有若干条是**运行时行为测试**（真的起 git 子进程、真的跑一次注定失败的回滚、真的起本地代理验证 HTTP `CONNECT` 隧道与 Fetch route 的 SSE 流、验证异步 helper 启动失败不杀宿主等），不只是源码正则：
 
 ```
 runUpdateStreaming resolves and closes the stream on a non-git directory
@@ -395,7 +395,7 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 
 ## 版本历史
 
-当前 **v2.0.3**。完整逐版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前 **v2.0.4**。完整逐版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 隐私
 

@@ -8,7 +8,7 @@
 
 サイドバーのボタンを 1 回押すだけで DSH をアップグレードできます。git や pnpm のコマンドを手打ちする必要はもうありません。
 
-[![Version](https://img.shields.io/badge/version-2.0.3-4f8cff)](CHANGELOG.ja.md)
+[![Version](https://img.shields.io/badge/version-2.0.4-4f8cff)](CHANGELOG.ja.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#互換性)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#インストール)
@@ -135,7 +135,7 @@ pnpm install → pnpm run clean → pnpm run build
 | ゲート | 何を止めるか | 解除方法 |
 |---|---|---|
 | **必須パス** | 対象 tag に `packages/client/ui-context-menu/package.json`（`contextMenus` を提供）が無い——チェックアウトすると Web UI が `Failed to load plugins` で止まる | パネルの「それでもチェックアウト」を押す、`allowMissingRequiredPaths: true` を設定する、または `requiredPaths: []` でチェック自体を無効化 |
-| **Peer 競合** | **有効化済み**プラグインの harness / dsh `peerDependencies` が対象バージョンをカバーできない（WorkBuddy のようにバージョンを固定するもの）。`dsh.profile.bundles` の有効なバンドルのみを走査し（シンボリックリンク / Junction 導入ディレクトリにも対応）、空白区切り演算子やハイフン範囲を含む標準 npm semver 範囲に対応。prerelease 対象は安定版でも二重確認して誤検知を防止。比較するのは harness と同じバージョン系列のパッケージ（`@deepseek-ai/dsh-*` など）のみで、`cordis` や `schemastery` のような独自系列の peer は対象外です | 「更新を開始」を押すとパネル内で事前チェックし、プラグイン単位で一覧表示してから実行します（更新の途中で割り込むことはありません）。`block` / `ignore` に変更できます |
+| **Peer 競合** | **有効化済み**プラグインの harness / dsh `peerDependencies` が対象バージョンをカバーできない（WorkBuddy のようにバージョンを固定するもの）。`dsh.profile.bundles` の有効なバンドルのみを走査し（シンボリックリンク / Junction 導入ディレクトリにも対応）、空白区切り演算子やハイフン範囲を含む標準 npm semver 範囲に対応。prerelease 対象は安定版でも二重確認して誤検知を防止。比較するのは harness と同じバージョン系列のパッケージ（`@deepseek-ai/dsh-*` など）のみで、`cordis` や `schemastery` のような独自系列の peer は対象外です。加えて、プロファイルのマニフェストで `@deepseek-ai/dsh*` 依存が**厳密バージョンに固定**されている場合も検出します。範囲（`^`/`~`）は install で新しいバージョンへ動きますが、厳密固定は動かないため、更新後も古いままで、それを必要とするプラグイン行が起動時に無効化されます | 「更新を開始」を押すとパネル内で事前チェックし、プラグイン単位で一覧表示してから実行します（更新の途中で割り込むことはありません）。`block` / `ignore` に変更できます |
 | **残留 lib/** | 旧バージョンで gitignore されていた `lib/` が、パッケージディレクトリごと新 tag に消された後もディスクに残る（典型例：古い `ui-context-menu/lib` が `contextMenus` を注入し続ける） | 自動処理：ホワイトリストのルート（`packages/`、`apps/`）配下で「旧ツリーにあり新ツリーに無い」パッケージの `lib/` だけを削除 |
 | **起動ログ** | ビルドは成功したのに、再起動後のログに `did not activate` / `Failed to load plugins` が出る | 自動ロールバック。手を出す必要はありません |
 
@@ -344,21 +344,21 @@ dsh plugin --profile web add link:$(pwd)
 ```
 
 ```
-lib/index.js                3421 行  host 側：API ルート、更新／切り戻しのパイプライン、stash、起動ヘルスチェック、HTTP CONNECT トンネル
-lib/client.js               2329 行  ブラウザ側：サイドバーのボタン、ポップオーバー、i18n（classic script、ビルド無し）
-lib/safety.js                774 行  純粋関数：リポジトリ身元検証、tag 比較、peer 競合、パスのホワイトリスト、認証情報マスク、環境のクリーンアップ
-test/update-safety.test.mjs 2753 行  69 件のテスト
+lib/index.js                3697 行  host 側：API ルート、更新／切り戻しのパイプライン、stash、起動ヘルスチェック、HTTP CONNECT トンネル
+lib/client.js               2667 行  ブラウザ側：サイドバーのボタン、ポップオーバー、i18n（classic script、ビルド無し）
+lib/safety.js               1421 行  純粋関数：リポジトリ身元検証、tag 比較、peer 競合、パスのホワイトリスト、認証情報マスク、環境のクリーンアップ
+test/update-safety.test.mjs 3683 行  91 件のテスト
 icon.svg                      18 行  プラグインアイコン（128 グリッド）
 ```
 
 ```bash
 node --test test/*.test.mjs
-# ℹ tests 69 · pass 69 · fail 0
+# ℹ tests 91 · pass 91 · fail 0
 ```
 
-なお、`revision check and orphan lib deletion use a real git tree` はシンボリックリンクの作成が必要なため、Windows で開発者モードが無効な環境では権限をプローブして自動スキップ（68 pass / 1 skipped）されます（故障ではありません）。権限が有効な環境や Unix 系環境では 69 件すべてが通過します。
+なお、`revision check and orphan lib deletion use a real git tree` はシンボリックリンクの作成が必要なため、Windows で開発者モードが無効な環境では権限をプローブして自動スキップ（90 pass / 1 skipped）されます（故障ではありません）。権限が有効な環境や Unix 系環境では 91 件すべてが通過します。
 
-69 件のうち一部は**実行時の挙動テスト**（実際に git の子プロセスを起動し、必ず失敗するロールバックを走らせ、ローカルプロキシを立てて HTTP `CONNECT` トンネルや Fetch route の SSE ストリーミング、helper 非同期起動失敗時の挙動を検証する など）で、ソースの正規表現だけではありません。
+91 件のうち一部は**実行時の挙動テスト**（実際に git の子プロセスを起動し、必ず失敗するロールバックを走らせ、ローカルプロキシを立てて HTTP `CONNECT` トンネルや Fetch route の SSE ストリーミング、helper 非同期起動失敗時の挙動を検証する など）で、ソースの正規表現だけではありません。
 
 ```
 runUpdateStreaming resolves and closes the stream on a non-git directory
@@ -395,7 +395,7 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 
 ## バージョン履歴
 
-現在 **v2.0.3**。バージョンごとの完全な記録は [CHANGELOG.ja.md](CHANGELOG.ja.md) を参照してください。
+現在 **v2.0.4**。バージョンごとの完全な記録は [CHANGELOG.ja.md](CHANGELOG.ja.md) を参照してください。
 
 ## プライバシー
 

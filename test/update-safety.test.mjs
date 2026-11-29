@@ -37,8 +37,7 @@ import {
   restoreProfileUndoJournal,
   clearProfileUndoJournal,
   takeRestartFailureMarker,
-  pruneProfileBundlesForTarget,
-  enableProfileBundlesForTarget,
+  pinnedHarnessPackages,
   semverSatisfies,
   tagHealthMessages,
   verifyHarnessRepo,
@@ -320,9 +319,14 @@ test('profile writes keep the original file mode', () => {
     const file = join(dir, 'package.json')
     writeFileSync(file, JSON.stringify({ dsh: { profile: { bundles: ['a'] } } }, undefined, 2) + '\n')
     chmodSync(file, 0o644)
+    // Compare against what this file actually had, not against a hardcoded 0644:
+    // Windows has no POSIX permission bits, so statSync reports 0666 there and a
+    // literal 0644 expectation can never hold. Capturing the mode first keeps the
+    // real regression (a write that tightens the file to 0600) under test on every
+    // platform — including the case where the umask already produced 0600.
+    const modeBefore = statSync(file).mode & 0o777
     updateProfileBundles(dir, (list) => [...list, 'b'])
-    // A bundle-list edit must not silently tighten the file to 0600.
-    assert.equal(statSync(file).mode & 0o777, 0o644, 'mode must be preserved')
+    assert.equal(statSync(file).mode & 0o777, modeBefore, 'mode must be preserved')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -599,6 +603,97 @@ test('independently versioned toolchain peers are never reported against the har
       'only the harness-synced pin may be reported')
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// Regression for the miss that let a real update break three MCP servers: the
+// scan only read enabled bundles' OWN peerDependencies, so an exact pin sitting
+// in the profile manifest (cua-driver-native → dsh-mcp-client@0.2.3-alpha.2) was
+// invisible. The boot log then disabled every row resolving to the stale copy
+// while the update itself reported success.
+test('an exact harness pin in the profile manifest is reported even without a peer conflict', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-profiles-pinned-'))
+  const profile = join(root, 'web')
+  const write = (rel, json) => {
+    const file = join(profile, rel)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(json))
+  }
+  try {
+    write('package.json', {
+      dependencies: {
+        '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native': '0.2.3-alpha.2',
+        // Ranges float to the target on install; a linked checkout has no version.
+        '@deepseek-ai/dsh-subagent-codex': 'link:../../../deepseek-harness/packages/subagent/subagent-codex',
+        dshmarket: '1.85.0',
+      },
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-experimental-computer-use-cua-driver-native', 'dshmarket'] } },
+    })
+    // The bundle itself has no conflicting peerDependency: that is the whole point.
+    write('node_modules/@deepseek-ai/dsh-experimental-computer-use-cua-driver-native/package.json', {
+      name: '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native',
+      version: '0.2.3-alpha.2',
+      dependencies: { '@deepseek-ai/dsh-mcp-client': '0.2.3-alpha.2' },
+    })
+    write('node_modules/dshmarket/package.json', { name: 'dshmarket', version: '1.85.0' })
+    const found = scanProfilePeerConflicts('dsh-v0.2.3-alpha.3', root)
+    assert.deepEqual(found.map((c) => [c.dependency, c.range, c.kind]), [
+      ['@deepseek-ai/dsh-experimental-computer-use-cua-driver-native', '0.2.3-alpha.2', 'pinned'],
+    ], 'a manifest-level exact pin must be surfaced as a pinned entry')
+    // A pin that already equals the target is not a conflict.
+    write('package.json', {
+      dependencies: { '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native': '0.2.3-alpha.3' },
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'] } },
+    })
+    assert.deepEqual(scanProfilePeerConflicts('dsh-v0.2.3-alpha.3', root), [],
+      'a pin matching the target must not be reported')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// Regression for the 23 s stall measured on the real checkout: the plan asked git
+// once per bundle name. It now builds one name index per revision, so a plan over
+// a repo with hundreds of manifests must stay fast — and must still be CORRECT,
+// because an empty index silently returns no bundles at all.
+test('bundle planning stays fast and correct on a many-package repo', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'dsh-plan-speed-'))
+  const profiles = mkdtempSync(join(tmpdir(), 'dsh-plan-speed-profiles-'))
+  try {
+    const writePkg = (rel, json) => {
+      const file = join(repo, rel, 'package.json')
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, JSON.stringify(json, undefined, 2) + '\n')
+    }
+    // 200 packages is enough to expose per-name git spawns without slowing the suite.
+    for (let i = 0; i < 200; i++) {
+      writePkg(`packages/group${i % 10}/pkg${i}`, { name: `@deepseek-ai/dsh-pkg${i}`, version: '1.0.0' })
+    }
+    writePkg('packages/bundle/base', { name: '@deepseek-ai/dsh-base', version: '1.0.0', dsh: { bundle: { patch: './p.yml' } } })
+    const profile = join(profiles, 'web')
+    mkdirSync(profile, { recursive: true })
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    }, undefined, 2) + '\n')
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root' }))
+    git(repo, ['init'])
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'base'])
+    git(repo, ['tag', 'dsh-v0.2.3-alpha.2'])
+    writePkg('packages/bundle/addon', { name: '@deepseek-ai/dsh-addon', version: '1.1.0', dsh: { bundle: { patch: './p.yml' } } })
+    git(repo, ['add', '.'])
+    git(repo, ['-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-m', 'next'])
+    git(repo, ['tag', 'dsh-v0.2.3-alpha.3'])
+    git(repo, ['checkout', '-q', 'dsh-v0.2.3-alpha.2'])
+    const startedAt = Date.now()
+    const plan = planProfileBundles(repo, 'dsh-v0.2.3-alpha.3', profiles, 'enable')
+    const elapsed = Date.now() - startedAt
+    assert.deepEqual(plan.map((entry) => entry.added), [['@deepseek-ai/dsh-addon']],
+      'the new bundle must still be found')
+    assert.ok(elapsed < 5000, `planning took ${elapsed}ms; per-name git calls are back`)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(profiles, { recursive: true, force: true })
   }
 })
 
@@ -1650,7 +1745,10 @@ test('the progress view reports elapsed time so a long build does not look hung'
 })
 
 test('closing the panel discards the pending peer confirmation', () => {
-  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  // Normalize line endings: .gitattributes forces CRLF in the working tree, so a
+  // pattern written with bare \n only matched on an LF checkout and this test failed
+  // on a clean clone. The assertions are about code shape, not about EOL style.
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
   // The panel must learn whether it is open…
   assert.ok(/function UpdatePanel\(\{[^}]*\bopen\b/.test(client),
     'UpdatePanel must receive an `open` prop so it can reset on close')
