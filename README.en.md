@@ -91,7 +91,7 @@ After fetching via a third-party mirror (`gh-proxy.com` / `ghproxy.net` / `ghfas
 
 ### Automatic checks
 
-On by default, once every 6 hours, with 1 / 6 / 12 / 24 hour options. Every `dsh web` start also triggers one check. A background check that finds a new version only changes how the button looks — no dialog, no interruption; a failure quietly falls back to the next mirror.
+On by default, once every 6 hours, with 1 / 6 / 12 / 24 hour options. Every `dsh web` start also triggers one check. A background check that finds a new version only changes how the button looks — no dialog, no interruption. Only Auto falls back to mirrors. Background checks respect a fixed GitHub or mirror selection.
 
 ### One-click update pipeline
 

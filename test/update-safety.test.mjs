@@ -1491,28 +1491,6 @@ test('safety-gate interceptions reopen the panel so the user can confirm', () =>
     'the confirm-state button must not assign the failure label')
 })
 
-test('when an update is available, the version list only offers older versions to roll back to', () => {
-  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  // The “available” view already has a top-level “start update” button; listing
-  // newer tags with an “update to this version” button below duplicated it.
-  const a = client.indexOf('} else if (view.kind === "available" && status !== undefined)')
-  const b = client.indexOf('} else if (view.kind === "result"', a)
-  const block = client.slice(a, b)
-  assert.ok(/manualOptions = \(Array\.isArray\(status\.tags\) \? status\.tags : \[\]\)\s*\r?\n\s*\.filter\(\(t\) => t !== status\.localTag && compareTagTo\(t, status\.localTag\) < 0\)/.test(block),
-    'available view must filter the version list to tags older than local only')
-  assert.ok(block.includes('tr("或回退到历史版本")'),
-    'the section must be labelled as rollback-only, avoiding duplication with “start update”')
-  // The up-to-date view must also only offer older versions — offering an
-  // “update to this version” there is self-contradictory.
-  const result = client.slice(b, client.indexOf('} else if (view.kind === "updating"', b))
-  assert.ok(/manualOptions = \(Array\.isArray\(status\.tags\) \? status\.tags : \[\]\)\s*\r?\n\s*\.filter\(\(t\) => t !== status\.localTag && compareTagTo\(t, status\.localTag\) < 0\)/.test(result),
-    'up-to-date view must also filter to older versions only')
-  assert.ok(result.includes('tr("或回退到历史版本")'),
-    'the up-to-date view must label its version list as rollback-only')
-  assert.ok(!/tr\("更新到此版本"\)/.test(result),
-    'an up-to-date view must never offer “update to this version”')
-})
-
 test('auto-refresh uses a localStorage boot marker, independent of the SSE stream', () => {
   const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   // The build step replaces web assets and can sever the SSE before the done
@@ -1744,22 +1722,6 @@ test('the progress view reports elapsed time so a long build does not look hung'
     'the elapsed hint must not reference upPct, which is out of scope inside UpdatePanel')
 })
 
-test('closing the panel discards the pending peer confirmation', () => {
-  // Normalize line endings: .gitattributes forces CRLF in the working tree, so a
-  // pattern written with bare \n only matched on an LF checkout and this test failed
-  // on a clean clone. The assertions are about code shape, not about EOL style.
-  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
-  // The panel must learn whether it is open…
-  assert.ok(/function UpdatePanel\(\{[^}]*\bopen\b/.test(client),
-    'UpdatePanel must receive an `open` prop so it can reset on close')
-  assert.ok(/\n\s*open,\n/.test(client),
-    'the trigger must pass `open` into the panel')
-  // …and reset both peer states when it closes.
-  const resetEffect = /if \(open\) return;\s*\r?\n\s*peerCheckToken\.current\+\+;\s*\r?\n\s*setPeerChecking\(false\);\s*\r?\n\s*setPendingPeer\(null\);/
-  assert.ok(resetEffect.test(client),
-    'a closed panel must invalidate the in-flight pre-check and clear the pending confirmation')
-})
-
 test('rollback reaches the same restart-and-refresh path as an update', () => {
   const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   const server = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
@@ -1789,7 +1751,7 @@ test('the running button shows progressive wording instead of a fake percentage'
   // a guess. A guessed number that stalls is worse than no number at all.
   assert.ok(!/updateLabel = wide \? upStep \+ " " \+ upPct \+ "%"/.test(client),
     'the running label must not append a percentage')
-  assert.ok(/updateLabel = wide \? \(upStep \|\|/.test(client),
+  assert.ok(/updateLabel = upStep \|\|/.test(client),
     'the running label must be the stage wording alone')
   assert.ok(/ing: tr\("安装中"\)/.test(client),
     'each stage must carry a progressive-form label')
@@ -1801,7 +1763,7 @@ test('the running button shows progressive wording instead of a fake percentage'
   assert.ok(/function ensureProgressAnim\(\)/.test(client) && /PROGRESS_ANIM_ID/.test(client),
     'the animation must be injected once and deduplicated by id')
   // Completion wording must say what finished, not a generic check mark.
-  assert.ok(/upPhase === "done"\) \{\r?\n\s*updateLabel = wide \? \(targetTagNow \? tr\("回退完成"\) : tr\("更新完成"\)\)/.test(client),
+  assert.ok(/upPhase === "done"\) \{\r?\n\s*updateLabel = targetTagNow \? tr\("回退完成"\) : tr\("更新完成"\)/.test(client),
     'completion must name the operation that just finished')
 })
 
@@ -1818,25 +1780,6 @@ test('the progress window stays open and can be closed without killing the run',
   // The safety gate must still be able to surface its confirm card.
   assert.ok(/setUpPhase\("confirm"\)/.test(client),
     'a safety gate must be able to switch the window into the confirm state')
-})
-
-test('the panel warns about the blank screen in a prominent place', () => {
-  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  // A first-time user seeing a whole blank page concludes the install broke.
-  // The warning has to be in the panel before the run, not only in the live log.
-  assert.ok(/function BlindHint\(\{ h, T \}\)/.test(client),
-    'the blank-screen hint must be its own component so it renders in every view')
-  assert.ok(/h\(BlindHint, \{ h, T \}\)/.test(client),
-    'the panel must actually render the hint')
-  const hintIdx = client.indexOf('h(BlindHint, { h, T })')
-  const bodyIdx = client.indexOf('display: "flex", flexDirection: "column", gap: 8, minWidth: 0', hintIdx)
-  assert.ok(hintIdx > 0 && bodyIdx > hintIdx,
-    'the hint must sit above the body, in the path the eye already travels')
-  // Dark themes turn a blank page black, so the copy cannot say "white screen" only.
-  assert.ok(client.includes('深色主题下是黑屏'),
-    'the wording must cover dark themes, where the blank page is black')
-  assert.ok(client.includes('浅色主题下是白屏'),
-    'the wording must also cover light themes, where it really is white')
 })
 
 test('the auto-check toggle is geometrically symmetric', () => {
@@ -2123,6 +2066,42 @@ test('handleRun handles "null" JSON body safely without locking the latch, and r
 
     await ctx._dispose()
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('startup and internal checks leave the one-shot restart warning for the visible panel', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-restart-status-'))
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const oldHome = process.env[homeKey]
+  try {
+    process.env[homeKey] = root
+    assert.equal(homedir(), root)
+    git(root, ['init'])
+    git(root, ['remote', 'add', 'origin', 'https://example.com/a/b.git'])
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root' }))
+    git(root, ['add', '.'])
+    git(root, ['commit', '-m', 'init'])
+    const config = { repoDir: root, autoRestart: false }
+    const { ctx, routes } = mockCtx()
+    apply(ctx, config)
+    const route = routes.get(UPDATE_PATHS.status).fetch
+    const url = 'http://localhost' + UPDATE_PATHS.status + '?source=mirror&mirror=gh-proxy'
+    mkdirSync(join(root, '.dsh'), { recursive: true })
+    const reason = 'port still busy'
+    writeFileSync(join(root, '.dsh', 'restart-failed.json'), JSON.stringify({ at: new Date().toISOString(), reason }))
+
+    // Use the same internal check as /run, but never invoke the updater.
+    const internal = await checkStatus(root, config, { source: 'mirror', mirror: { id: 'gh-proxy', label: 'mirror' } })
+    assert.equal(internal.restartFailure, undefined)
+    const silent = await (await route(new Request(url + '&background=1'))).json()
+    assert.equal(silent.restartFailure, undefined)
+    const visible = await (await route(new Request(url))).json()
+    assert.equal(visible.restartFailure.reason, reason)
+    assert.equal((await (await route(new Request(url))).json()).restartFailure, undefined)
+  } finally {
+    if (oldHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = oldHome
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -3472,12 +3451,13 @@ test('runUpdateStreaming rolls back and does not kill host when scheduleBootVeri
   }
 })
 
-test('client UpdateTrigger/UpdatePanel render npm-install, not-harness-repo, and fork repoSlug release URLs', async () => {
+test('client UpdateTrigger/UpdatePanel: version choices, preflight, status and release links', async (t) => {
   const clientCode = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 
   function createReactHarness() {
     const Fragment = Symbol('Fragment')
     const instances = new Map()
+    const mounted = new Set()
     let currentHooks = null
     let hookIndex = 0
     const react = {
@@ -3491,6 +3471,10 @@ test('client UpdateTrigger/UpdatePanel render npm-install, not-harness-repo, and
         return [slot.value, (next) => { slot.value = typeof next === 'function' ? next(slot.value) : next }]
       },
       useEffect() {},
+      useLayoutEffect(setup) {
+        const idx = hookIndex++
+        if (!(idx in currentHooks)) currentHooks[idx] = { cleanup: setup() }
+      },
       useRef(init) {
         const idx = hookIndex++
         if (!(idx in currentHooks)) {
@@ -3512,6 +3496,7 @@ test('client UpdateTrigger/UpdatePanel render npm-install, not-harness-repo, and
     function render(node, path = 'root') {
       if (node === null || node === undefined || typeof node !== 'object') return node
       if (typeof node.type === 'function') {
+        mounted.add(path)
         if (!instances.has(path)) instances.set(path, [])
         const prevHooks = currentHooks
         const prevIdx = hookIndex
@@ -3545,18 +3530,34 @@ test('client UpdateTrigger/UpdatePanel render npm-install, not-harness-repo, and
       if (typeof node !== 'object') return String(node)
       return (node.children || []).map(textOf).join('')
     }
-    return { react, render, collect, textOf }
+    // The panel is removed from the tree on close; React then runs its cleanup.
+    function renderRoot(node) {
+      mounted.clear()
+      const tree = render(node)
+      for (const [path, hooks] of instances) {
+        if (mounted.has(path)) continue
+        for (const hook of hooks) hook.cleanup?.()
+        instances.delete(path)
+      }
+      return tree
+    }
+    return { react, render: renderRoot, collect, textOf }
   }
 
-  async function renderAfterCheck({ lang = 'zh-CN', statusPayload, notesPayload = { ok: false } }) {
+  async function renderAfterCheck({ lang = 'zh-CN', statusPayload, peers, notesPayload = { ok: false } }) {
     const harness = createReactHarness()
     const opened = []
+    const requests = []
     let loaded = null
     const store = new Map()
     const sandbox = {
       console, Date, Math, JSON, Number, String, Array, Object, Set, Map, RegExp, Error, Promise, TextDecoder,
       encodeURIComponent, parseInt,
       fetch: async (url) => {
+        requests.push(url)
+        if (url.startsWith('/api/dsh-update/peers?')) {
+          return { ok: true, json: async () => ({ conflicts: await peers }) }
+        }
         if (String(url).startsWith('/api/dsh-update/status')) {
           return { ok: true, status: 200, json: async () => statusPayload }
         }
@@ -3598,13 +3599,64 @@ test('client UpdateTrigger/UpdatePanel render npm-install, not-harness-repo, and
     assert.equal(typeof TriggerComponent, 'function')
 
     // Click the trigger button to open the panel and await /status + /release-notes
-    const initialTree = harness.render(harness.react.createElement(TriggerComponent, { wide: true }))
+    const render = () => harness.render(harness.react.createElement(TriggerComponent, { wide: true }))
+    const initialTree = render()
     const triggerBtn = harness.collect(initialTree, (n) => n.type === 'button')[0]
     triggerBtn.props.onClick()
-    await new Promise((r) => setTimeout(r, 15))
-    const tree = harness.render(harness.react.createElement(TriggerComponent, { wide: true }))
-    return { tree, harness, opened }
+    await new Promise(setImmediate)
+    return { tree: render(), render, harness, opened, requests }
   }
+
+  const localTag = 'dsh-v1.0.0'
+  const older = 'dsh-v0.9.0-rc.1'
+  const next = 'dsh-v1.1.0-beta.2'
+  for (const outdated of [true, false]) {
+    const statusPayload = { ok: true, localTag, remoteTag: outdated ? next : localTag, outdated, tags: [next, localTag, older] }
+    await t.test('only older tags appear in rollback; no duplicate upgrade action (outdated=' + outdated + ')', async () => {
+      const { tree, harness } = await renderAfterCheck({ statusPayload })
+      const { textOf, collect } = harness
+      const options = collect(tree, (n) => n.type === 'option' && n.props.value.startsWith('dsh-'))
+      assert.deepEqual(options.map(textOf), [older])
+      assert.match(textOf(tree), /或回退到历史版本/)
+      assert.doesNotMatch(textOf(tree), /更新到此版本/)
+      assert.equal(collect(tree, (n) => n.type === 'button' && textOf(n) === '开始更新').length, Number(outdated))
+      const summary = collect(tree, (n) => n.props.role === 'status')[0]
+      assert.equal(textOf(summary).includes('预发布'), outdated)
+      assert.match(textOf(tree), /浅色主题下是白屏，深色主题下是黑屏/)
+      assert.ok(textOf(tree).indexOf('更新时页面会短暂空白') < textOf(tree).indexOf(outdated ? '开始更新' : '回退到此版本'))
+    })
+
+    await t.test('closing during peer preflight prevents a late /run (outdated=' + outdated + ')', async () => {
+      let resolve
+      const peers = new Promise((r) => { resolve = r })
+      const { tree, render, harness, requests } = await renderAfterCheck({ statusPayload, peers })
+      const { collect, textOf } = harness
+      const action = outdated ? '开始更新' : '回退到此版本'
+      collect(tree, (n) => n.type === 'button' && textOf(n) === action)[0].props.onClick()
+      const pending = render()
+      assert.ok(requests.includes('/api/dsh-update/peers?tag=' + (outdated ? next : older)))
+      assert.match(textOf(pending), /正在检查已安装插件/)
+      assert.ok(collect(pending, (n) => n.props['aria-pressed'] !== undefined).every((n) => n.props.disabled))
+      assert.doesNotMatch(textOf(pending), /开始更新|回退到此版本/)
+      collect(pending, (n) => n.props['aria-label'] === '关闭')[0].props.onClick()
+      assert.equal(collect(render(), (n) => n.props.role === 'dialog').length, 0)
+      resolve([])
+      await new Promise(setImmediate)
+      assert.ok(!requests.includes('/api/dsh-update/run'))
+    })
+  }
+
+  await t.test('missing remote tags do not claim success; previous success cannot hide a restart failure', async () => {
+    const { tree, harness, requests } = await renderAfterCheck({
+      statusPayload: { ok: true, localTag, lastUpdate: { ok: true, tag: localTag }, restartFailure: { reason: 'port busy' } },
+    })
+    const { collect, textOf } = harness
+    assert.match(textOf(tree), /未找到可用的远程版本/)
+    assert.match(textOf(tree), /port busy/)
+    assert.doesNotMatch(textOf(tree), /已是最新|上次更新已完成|开始更新|更新时页面会短暂空白/)
+    collect(tree, (n) => n.type === 'button' && textOf(n) === '重新检查')[0].props.onClick()
+    assert.equal(requests.filter((s) => s === '/api/dsh-update/status').length, 2)
+  })
 
   // 1. npm-install errorCode renders upgrade guidance in zh and en
   const npmZh = await renderAfterCheck({
