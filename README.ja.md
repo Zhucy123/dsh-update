@@ -8,7 +8,7 @@
 
 サイドバーのボタンを 1 回押すだけで DSH をアップグレードできます。git や pnpm のコマンドを手打ちする必要はもうありません。
 
-[![Version](https://img.shields.io/badge/version-2.0.4-4f8cff)](CHANGELOG.ja.md)
+[![Version](https://img.shields.io/badge/version-2.0.5-4f8cff)](CHANGELOG.ja.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#互換性)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#インストール)
@@ -168,7 +168,7 @@ pnpm install → pnpm run clean → pnpm run build
 ### 同時実行と安全境界
 
 - 同時に実行できる更新タスクは 1 つだけ。重複して起動すると 409 を返します
-- 5 つの API ルートはすべて DSH の**共有 `/api` 認証チャネル**(`ctx.connection.fetch.register`)に登録されます。ホストがプラグインに到達する前に Host/Origin 信頼フェンス(DNS rebinding / クロスオリジン対策)とブラウザのログインチェックを適用するため、ブラウザで開いている任意のウェブページから呼び出すことはできません。401/403 はプラグインではなくホストが返します
+- 7 つの API ルートはすべて DSH の**共有 `/api` 認証チャネル**(`ctx.connection.fetch.register`)に登録されます。ホストがプラグインに到達する前に Host/Origin 信頼フェンス(DNS rebinding / クロスオリジン対策)とブラウザのログインチェックを適用するため、ブラウザで開いている任意のウェブページから呼び出すことはできません。401/403 はプラグインではなくホストが返します
 - `/run` や `/restart` などシステムを変更するエンドポイントもログインで保護されます。プラグイン側はポリシーチェック(supervisor / `allowRestart` / 実行中タスク / ターゲットタグのホワイトリスト)のみを行います
 - `POST /api/dsh-update/run` はリクエストボディを 64 KiB 以下に制限（超過時は 413）し、不正な JSON や非オブジェクト JSON には HTTP 400 を返します（空パラメータとして黙って続行しません）
 - 会話実行中の警告から「強制更新」の二次確認へ進んでも、自動 stash（`stash`）などの選択はそのまま引き継がれます。`done` / `error` 状態でサイドバーボタンを押して再確認するときも選択済みのネットワーク経路・プロキシ設定を維持します
@@ -286,8 +286,10 @@ flowchart TD
 | `/api/dsh-update/status` | GET | バージョン比較 + ローカル履歴 tag の一覧。`?source=&mirror=&proxyPort=` で現在のネットワーク経路に切り替えて再問い合わせできる |
 | `/api/dsh-update/ping` | GET | 極めて軽量な生存確認。`boot` / `pid` / `inFlight` を返し、再起動ポーリング専用（git も読まず profile も走査しない） |
 | `/api/dsh-update/release-notes?tag=` | GET | 指定したバージョンの GitHub Releases の説明 |
+| `/api/dsh-update/peers?tag=` | GET | インストール済み profile プラグインのみを走査する peer 競合の事前チェック（git もネットワークも使わない） |
 | `/api/dsh-update/run` | POST | 更新 / 切り戻しをストリーミング実行（`text/event-stream`） |
 | `/api/dsh-update/restart` | POST | 元の起動コマンドで新しいプロセスを立ち上げる |
+| `/api/dsh-update/restart-failure-ack?at=` | POST | パネルが再起動失敗の警告を表示した後に確認し、使い切りのマーカーを消費する。`at` で該当するタイムスタンプのみ削除 |
 
 ## 互換性
 
@@ -344,21 +346,21 @@ dsh plugin --profile web add link:$(pwd)
 ```
 
 ```
-lib/index.js                3697 行  host 側：API ルート、更新／切り戻しのパイプライン、stash、起動ヘルスチェック、HTTP CONNECT トンネル
-lib/client.js               2667 行  ブラウザ側：サイドバーのボタン、ポップオーバー、i18n（classic script、ビルド無し）
-lib/safety.js               1421 行  純粋関数：リポジトリ身元検証、tag 比較、peer 競合、パスのホワイトリスト、認証情報マスク、環境のクリーンアップ
-test/update-safety.test.mjs 3683 行  91 件のテスト
+lib/index.js                3728 行  host 側：API ルート、更新／切り戻しのパイプライン、stash、起動ヘルスチェック、HTTP CONNECT トンネル
+lib/client.js               2649 行  ブラウザ側：サイドバーのボタン、ポップオーバー、i18n（classic script、ビルド無し）
+lib/safety.js               1463 行  純粋関数：リポジトリ身元検証、tag 比較、peer 競合、パスのホワイトリスト、認証情報マスク、環境のクリーンアップ
+test/update-safety.test.mjs 3763 行  94 件のテスト
 icon.svg                      18 行  プラグインアイコン（128 グリッド）
 ```
 
 ```bash
 node --test test/*.test.mjs
-# ℹ tests 91 · pass 91 · fail 0
+# ℹ tests 94 · pass 94 · fail 0
 ```
 
-なお、`revision check and orphan lib deletion use a real git tree` はシンボリックリンクの作成が必要なため、Windows で開発者モードが無効な環境では権限をプローブして自動スキップ（90 pass / 1 skipped）されます（故障ではありません）。権限が有効な環境や Unix 系環境では 91 件すべてが通過します。
+なお、`revision check and orphan lib deletion use a real git tree` はシンボリックリンクの作成が必要なため、Windows で開発者モードが無効な環境では権限をプローブして自動スキップ（93 pass / 1 skipped）されます（故障ではありません）。権限が有効な環境や Unix 系環境では 94 件すべてが通過します。
 
-91 件のうち一部は**実行時の挙動テスト**（実際に git の子プロセスを起動し、必ず失敗するロールバックを走らせ、ローカルプロキシを立てて HTTP `CONNECT` トンネルや Fetch route の SSE ストリーミング、helper 非同期起動失敗時の挙動を検証する など）で、ソースの正規表現だけではありません。
+94 件のうち一部は**実行時の挙動テスト**（実際に git の子プロセスを起動し、必ず失敗するロールバックを走らせ、ローカルプロキシを立てて HTTP `CONNECT` トンネルや Fetch route の SSE ストリーミング、helper 非同期起動失敗時の挙動を検証する など）で、ソースの正規表現だけではありません。
 
 ```
 runUpdateStreaming resolves and closes the stream on a non-git directory
@@ -376,8 +378,8 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 ### コード変更前に必読のハード制約
 
 1. **`lib/client.js` にビルド手順はありません**——classic script で、`window.__ModuleLoader__.load({ id, factory })` により登録され、内部で `require("react")` してプラットフォームのモジュールを取得します。ESM/TS に変えることはできず、裸の import もバンドラーも使えません。
-2. **`lib/client.js` は CRLF + タブインデント**で、**177** 個の `tr("中文原文")` 辞書項目を含みます。変更するときは完全一致（`\r\n` を含む）で行う必要があります。
-3. **React は `useState / useEffect / useRef / useCallback` + `createElement`（別名 `h`）だけ**を使い、JSX は使いません。
+2. **`lib/client.js` は CRLF + タブインデント**で、**195** 個の `tr("中文原文")` 辞書項目を含みます。変更するときは完全一致（`\r\n` を含む）で行う必要があります。
+3. **React は `useState / useEffect / useLayoutEffect / useRef / useCallback` + `createElement`（別名 `h`）だけ**を使い、JSX は使いません。
 4. **host 側のルートは必ず `ctx.connection.fetch.register` を使う**こと。ホストによる認証を受けます。裸の `webServer.register` + 自作 loopback fence に戻すと、ブラウザで開いている任意のページから更新を起動できてしまいます。メソッドのホワイトリストと `requestBody`(`/run` は `streaming`)はハンドラと一致させてください。
 
 ### 2種類の変更と2通りの反映方法
@@ -395,7 +397,7 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 
 ## バージョン履歴
 
-現在 **v2.0.4**。バージョンごとの完全な記録は [CHANGELOG.ja.md](CHANGELOG.ja.md) を参照してください。
+現在 **v2.0.5**。バージョンごとの完全な記録は [CHANGELOG.ja.md](CHANGELOG.ja.md) を参照してください。
 
 ## プライバシー
 

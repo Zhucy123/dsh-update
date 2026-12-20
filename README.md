@@ -8,7 +8,7 @@
 
 在侧栏点一下就能升级 DSH，不用再手敲一串 git 和 pnpm 命令。
 
-[![Version](https://img.shields.io/badge/version-2.0.4-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.5-4f8cff)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#兼容性)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#安装)
@@ -166,7 +166,7 @@ pnpm install → pnpm run clean → pnpm run build
 ### 并发与安全边界
 
 - 同一时间只允许一个更新任务，重复触发返回 409
-- 5 个 API 路由全部注册在 DSH 的**共享 `/api` 鉴权通道**（`ctx.connection.fetch.register`）。宿主在请求到达插件前统一做 Host/Origin 信任栅栏（防 DNS rebinding / 跨域调用）与浏览器登录态校验——你在浏览器里打开的任何网页都无法再调用它们。返回 401/403 的是宿主，不是插件自己
+- 7 个 API 路由全部注册在 DSH 的**共享 `/api` 鉴权通道**（`ctx.connection.fetch.register`）。宿主在请求到达插件前统一做 Host/Origin 信任栅栏（防 DNS rebinding / 跨域调用）与浏览器登录态校验——你在浏览器里打开的任何网页都无法再调用它们。返回 401/403 的是宿主，不是插件自己
 - `/run` / `/restart` 这类会真正改动系统的端点因此同样受登录态保护；插件侧只保留策略校验（supervisor / `allowRestart` / 进行中任务 / 目标 tag 白名单）
 - `POST /api/dsh-update/run` 限制请求体不超过 64 KiB（超限返回 413），非法或非对象 JSON 返回 HTTP 400（不再静默按空参数继续）
 - 检测到「有对话正在进行」时，强制更新二次确认会完整保留用户的自动暂存（`stash`）等选项；在 `done` / `error` 态点击侧栏按钮重查也会沿用已选择的网络来源与代理配置
@@ -286,8 +286,10 @@ flowchart TD
 | `/api/dsh-update/status` | GET | 版本对比 + 本地历史 tag 列表；`?source=&mirror=&proxyPort=` 可按当前网络来源重查 |
 | `/api/dsh-update/ping` | GET | 极轻量探活，返回 `boot` / `pid` / `inFlight`，重启轮询专用（不读 git、不扫 profile） |
 | `/api/dsh-update/release-notes?tag=` | GET | 指定版本的 GitHub Releases 说明 |
+| `/api/dsh-update/peers?tag=` | GET | 只扫已安装 profile 插件的 peer 冲突预检（不读 git、不联网） |
 | `/api/dsh-update/run` | POST | 流式执行更新 / 回退（`text/event-stream`） |
 | `/api/dsh-update/restart` | POST | 按原始启动命令拉起新进程 |
+| `/api/dsh-update/restart-failure-ack?at=` | POST | 面板展示过重启失败告警后确认消费一次性标记；`at` 限定只清除对应时间戳的那条 |
 
 ## 兼容性
 
@@ -344,21 +346,21 @@ dsh plugin --profile web add link:$(pwd)
 ```
 
 ```
-lib/index.js                3697 行  host 端：API 路由、更新/回退管线、stash、启动健康检查、HTTP CONNECT 代理隧道
-lib/client.js               2667 行  浏览器端：侧栏按钮、浮层、i18n（classic script，无构建）
-lib/safety.js               1421 行  纯函数：仓库身份校验、tag 比较、peer 冲突、路径白名单、凭据脱敏、环境清理
-test/update-safety.test.mjs 3683 行  91 条测试
+lib/index.js                3728 行  host 端：API 路由、更新/回退管线、stash、启动健康检查、HTTP CONNECT 代理隧道
+lib/client.js               2649 行  浏览器端：侧栏按钮、浮层、i18n（classic script，无构建）
+lib/safety.js               1463 行  纯函数：仓库身份校验、tag 比较、peer 冲突、路径白名单、凭据脱敏、环境清理
+test/update-safety.test.mjs 3763 行  94 条测试
 icon.svg                      18 行  插件图标（128 网格）
 ```
 
 ```bash
 node --test test/*.test.mjs
-# ℹ tests 91 · pass 91 · fail 0
+# ℹ tests 94 · pass 94 · fail 0
 ```
 
-其中 `revision check and orphan lib deletion use a real git tree` 这条用例需要创建符号链接——在未开启开发者模式的 Windows 上因无 symlink 权限会通过能力探测自动 skip（此时为 90 pass / 1 skipped），并非用例损坏；开启权限或类 Unix 环境实测为 91 条全部通过。
+其中 `revision check and orphan lib deletion use a real git tree` 这条用例需要创建符号链接——在未开启开发者模式的 Windows 上因无 symlink 权限会通过能力探测自动 skip（此时为 93 pass / 1 skipped），并非用例损坏；开启权限或类 Unix 环境实测为 94 条全部通过。
 
-91 条里有若干条是**运行时行为测试**（真的起 git 子进程、真的跑一次注定失败的回滚、真的起本地代理验证 HTTP `CONNECT` 隧道与 Fetch route 的 SSE 流、验证异步 helper 启动失败不杀宿主等），不只是源码正则：
+94 条里有若干条是**运行时行为测试**（真的起 git 子进程、真的跑一次注定失败的回滚、真的起本地代理验证 HTTP `CONNECT` 隧道与 Fetch route 的 SSE 流、验证异步 helper 启动失败不杀宿主等），不只是源码正则：
 
 ```
 runUpdateStreaming resolves and closes the stream on a non-git directory
@@ -376,8 +378,8 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 ### 几条硬约束（改代码前必读）
 
 1. **`lib/client.js` 没有构建步骤**——是 classic script，靠 `window.__ModuleLoader__.load({ id, factory })` 注册，内部 `require("react")` 拿平台模块。不能改成 ESM/TS、不能裸 import、不能加打包工具。
-2. **`lib/client.js` 是 CRLF + tab 缩进**，含 **177** 条 `tr("中文原文")` 字典项。改它必须用精确匹配（含 `\r\n`）。
-3. **React 只用 `useState / useEffect / useRef / useCallback` + `createElement`（别名 `h`）**，无 JSX。
+2. **`lib/client.js` 是 CRLF + tab 缩进**，含 **195** 条 `tr("中文原文")` 字典项。改它必须用精确匹配（含 `\r\n`）。
+3. **React 只用 `useState / useEffect / useLayoutEffect / useRef / useCallback` + `createElement`（别名 `h`）**，无 JSX。
 4. **host 端路由必须走 `ctx.connection.fetch.register`**，由宿主统一鉴权；不要再退回裸 `webServer.register` + 自写 loopback fence——那会让浏览器里打开的任意网页都能触发更新。端点方法白名单与 `requestBody`（`/run` 为 `streaming`）要保持和 handler 一致。
 
 ### 两类改动，两种生效方式
@@ -395,7 +397,7 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 
 ## 版本历史
 
-当前 **v2.0.4**。完整逐版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前 **v2.0.5**。完整逐版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 隐私
 

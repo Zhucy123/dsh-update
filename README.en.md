@@ -8,7 +8,7 @@
 
 Upgrade DSH with one click in the sidebar — no more typing out a string of git and pnpm commands.
 
-[![Version](https://img.shields.io/badge/version-2.0.4-4f8cff)](CHANGELOG.en.md)
+[![Version](https://img.shields.io/badge/version-2.0.5-4f8cff)](CHANGELOG.en.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4f8cff)](#compatibility)
 [![DSH](https://img.shields.io/badge/DSH-plugin%20%C2%B7%20web-blue)](#installation)
@@ -168,7 +168,7 @@ Chinese / English / Japanese. The language is resolved in order from `ctx.locale
 ### Concurrency and security boundaries
 
 - Only one update task at a time; a duplicate trigger returns 409
-- All 5 API routes are mounted on DSH's **shared authenticated `/api` channel** (`ctx.connection.fetch.register`). The host applies its Host/Origin trust fence (anti DNS-rebinding / cross-origin) and browser login check before a request reaches the plugin — no web page open in your browser can call them. The 401/403 comes from the host, not the plugin
+- All 7 API routes are mounted on DSH's **shared authenticated `/api` channel** (`ctx.connection.fetch.register`). The host applies its Host/Origin trust fence (anti DNS-rebinding / cross-origin) and browser login check before a request reaches the plugin — no web page open in your browser can call them. The 401/403 comes from the host, not the plugin
 - System-mutating endpoints such as `/run` and `/restart` are therefore login-gated; the plugin keeps only policy checks (supervisor / `allowRestart` / in-flight task / target-tag whitelist)
 - `POST /api/dsh-update/run` caps the request body at 64 KiB (returns 413 if exceeded) and rejects malformed or non-object JSON with HTTP 400 (never silently falling back to empty options)
 - When turns are in progress, the force-update second confirmation preserves user options such as auto-stash (`stash`); clicking the sidebar button in the `done` / `error` state to re-check also preserves the selected network source and proxy configuration
@@ -286,8 +286,10 @@ flowchart TD
 | `/api/dsh-update/status` | GET | Version comparison plus the local list of historical tags; `?source=&mirror=&proxyPort=` re-runs the check on the current network source |
 | `/api/dsh-update/ping` | GET | A very lightweight liveness probe returning `boot` / `pid` / `inFlight`, used only by restart polling (no git reads, no profile scan) |
 | `/api/dsh-update/release-notes?tag=` | GET | The GitHub Releases notes for the given version |
+| `/api/dsh-update/peers?tag=` | GET | Peer-conflict pre-check limited to installed profile plugins (no git reads, no network) |
 | `/api/dsh-update/run` | POST | Streams an update / rollback (`text/event-stream`) |
 | `/api/dsh-update/restart` | POST | Starts a new process from the original launch command |
+| `/api/dsh-update/restart-failure-ack?at=` | POST | Confirms the UI showed the restart-failure warning so the one-shot marker can be consumed; `at` limits removal to that timestamp |
 
 ## Compatibility
 
@@ -344,21 +346,21 @@ dsh plugin --profile web add link:$(pwd)
 ```
 
 ```
-lib/index.js                3697 lines  host side: API routes, update/rollback pipeline, stash, boot health check, HTTP CONNECT tunnel
-lib/client.js               2667 lines  browser side: sidebar button, popover, i18n (classic script, no build)
-lib/safety.js               1421 lines  pure functions: repo identity check, tag comparison, peer conflicts, path whitelist, secret redaction, env cleanup
-test/update-safety.test.mjs 3683 lines  91 tests
+lib/index.js                3728 lines  host side: API routes, update/rollback pipeline, stash, boot health check, HTTP CONNECT tunnel
+lib/client.js               2649 lines  browser side: sidebar button, popover, i18n (classic script, no build)
+lib/safety.js               1463 lines  pure functions: repo identity check, tag comparison, peer conflicts, path whitelist, secret redaction, env cleanup
+test/update-safety.test.mjs 3763 lines  94 tests
 icon.svg                      18 lines  plugin icon (128 grid)
 ```
 
 ```bash
 node --test test/*.test.mjs
-# ℹ tests 91 · pass 91 · fail 0
+# ℹ tests 94 · pass 94 · fail 0
 ```
 
-Note: `revision check and orphan lib deletion use a real git tree` requires creating a symlink — on Windows without Developer Mode enabled, `symlinkSync` throws `EPERM`, so it probes capability and skips automatically (90 pass / 1 skipped) rather than failing; with symlink permission or on Unix-like systems all 91 tests pass.
+Note: `revision check and orphan lib deletion use a real git tree` requires creating a symlink — on Windows without Developer Mode enabled, `symlinkSync` throws `EPERM`, so it probes capability and skips automatically (93 pass / 1 skipped) rather than failing; with symlink permission or on Unix-like systems all 94 tests pass.
 
-Several of the 91 are **runtime behavior tests** — they spawn real git subprocesses, run a rollback meant to fail, spin up a local proxy to exercise the HTTP `CONNECT` tunnel, and verify async helper spawn failures and SSE streams on Fetch routes — not regexes over source:
+Several of the 94 are **runtime behavior tests** — they spawn real git subprocesses, run a rollback meant to fail, spin up a local proxy to exercise the HTTP `CONNECT` tunnel, and verify async helper spawn failures and SSE streams on Fetch routes — not regexes over source:
 
 ```
 runUpdateStreaming resolves and closes the stream on a non-git directory
@@ -376,8 +378,8 @@ fetchJson tunnels HTTPS through local HTTP CONNECT proxy (normal & chunked) and 
 ### Hard constraints (read before touching the code)
 
 1. **`lib/client.js` has no build step** — it is a classic script registered through `window.__ModuleLoader__.load({ id, factory })`, and pulls in platform modules with `require("react")` internally. It can't become ESM/TS, can't use bare imports, and can't gain a bundler.
-2. **`lib/client.js` is CRLF with tab indentation** and holds **177** `tr("中文原文")` dictionary entries. Editing it requires exact matching (including `\r\n`).
-3. **React is limited to `useState / useEffect / useRef / useCallback` plus `createElement` (aliased `h`)** — no JSX.
+2. **`lib/client.js` is CRLF with tab indentation** and holds **195** `tr("中文原文")` dictionary entries. Editing it requires exact matching (including `\r\n`).
+3. **React is limited to `useState / useEffect / useLayoutEffect / useRef / useCallback` plus `createElement` (aliased `h`)** — no JSX.
 4. **Host-side routes must go through `ctx.connection.fetch.register`** so the host authenticates them. Do not fall back to a bare `webServer.register` + a hand-rolled loopback fence — that lets any web page open in the browser trigger an update. Keep the method whitelist and `requestBody` (`streaming` for `/run`) in sync with the handler.
 
 ### Two kinds of change, two ways to take effect
@@ -395,7 +397,7 @@ The repo standardizes on `* text=auto eol=crlf`: stored as LF inside the repo, c
 
 ## Version history
 
-Currently **v2.0.4**. See [CHANGELOG.en.md](CHANGELOG.en.md) for the full per-version history.
+Currently **v2.0.5**. See [CHANGELOG.en.md](CHANGELOG.en.md) for the full per-version history.
 
 ## Privacy
 

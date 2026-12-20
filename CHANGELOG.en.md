@@ -6,7 +6,29 @@ This plugin follows [semver](https://semver.org/) and is independent of DSH's `d
 
 > **npm package name**: `@zhucy123/dsh-update` (when it was published on 2026-09-02, the bare name `dsh-update` had already been registered by a third party as a 1.3KB placeholder shell package, so the scoped name was adopted; the plugin ID and the `/api/dsh-update/*` route prefix are still `dsh-update`, and the historical command in the v1.2.0 entry below is for illustration only).
 
-## v2.0.4 (current)
+## v2.0.5 (current)
+
+A follow-up release tightening the update panel, preflight races and restart warnings; tests grew from 91 to **94**.
+
+### Preflight and races
+
+- **A late preflight can no longer start an update after the panel closes**: the close button, Esc, outside click or the trigger toggle now invalidate the in-flight peer compatibility check synchronously; a late response will not trigger `/run`. A task that already started keeps running and its progress is still visible when the panel is reopened; unmount cleanup is only a fallback
+- **Rollback and update share the same checks**: the history list only offers tags older than the local one, rollback options expand on demand and the confirmation shows the target version; source selection, preflight and server-side target matching stay consistent for both paths
+- **A failed manual check no longer suppresses automatic checks**: only an adopted successful check updates `lastAutoAt`, and background checks pause while a manual check is in flight; one failed re-check on a dead network no longer silently skips the next 1/24-hour automatic check
+
+### Source and restart warnings
+
+- **Background checks respect the selected source**: background polling stays on the chosen GitHub or mirror source; only Auto lets the server fall back to mirrors. Switching sources no longer triggers an extra background request, and a late background response cannot overwrite the version state the user just saw
+- **Restart-failure warnings are consumed by acknowledgement**: `/status` now peeks at the marker without deleting it, and the visible panel confirms consumption via `POST /api/dsh-update/restart-failure-ack` with the marker timestamp only after adopting the response. A discarded response or an in-page re-check no longer loses the warning, and an older success record cannot cover it
+- **No more "up to date" when no remote version was found**: the status area says plainly that no remote version is available and keeps the "Re-check" action
+
+### Panel and interaction
+
+- Local version, remote version, mirror source and pre-release badge are shown together; the status panel and rollback section no longer duplicate the upgrade action
+- Short viewports scroll while the close button stays at the top; Esc and focus return are supported; collapsed sidebars keep the action label; waiting for a boot check or handing off to the background no longer reports completion early
+- Fixed the trigger `aria-expanded` state while the busy dialog hides the panel; synced Chinese, English and Japanese copy and docs, with no new runtime dependency
+
+## v2.0.4
 
 A code-review pass over v2.0.3: **a time tax paid on every update**, **a miss that silently took three MCP servers offline after an update**, plus two pieces of dead code / a misplaced doc block and one test defect that made `npm test` fail on a clean checkout. Tests grew from 89 to **91**.
 
