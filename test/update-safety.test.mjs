@@ -1307,12 +1307,13 @@ test('apply mounts all routes on connection.fetch, never on bare webServer', asy
     apply(ctx, { repoDir: dir })
     assert.equal(webServerRoutes.length, 0, 'no route may bypass connection auth via webServer.register')
     assert.deepEqual([...routes.keys()].sort(), [
-      UPDATE_PATHS.status, UPDATE_PATHS.ping, UPDATE_PATHS.notes, UPDATE_PATHS.peers, UPDATE_PATHS.run, UPDATE_PATHS.restart,
+      UPDATE_PATHS.status, UPDATE_PATHS.ping, UPDATE_PATHS.notes, UPDATE_PATHS.peers, UPDATE_PATHS.run, UPDATE_PATHS.restart, UPDATE_PATHS.restartFailureAck,
     ].sort())
     assert.deepEqual(routes.get(UPDATE_PATHS.status).methods, ['GET'])
     assert.deepEqual(routes.get(UPDATE_PATHS.run).methods, ['POST'])
     assert.equal(routes.get(UPDATE_PATHS.run).requestBody, 'streaming')
     assert.equal(routes.get(UPDATE_PATHS.restart).requestBody, 'buffered')
+    assert.deepEqual(routes.get(UPDATE_PATHS.restartFailureAck).methods, ['POST'])
     await ctx._dispose()
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -2098,6 +2099,16 @@ test('startup and internal checks leave the one-shot restart warning for the vis
     assert.equal(silent.restartFailure, undefined)
     const visible = await (await route(new Request(url))).json()
     assert.equal(visible.restartFailure.reason, reason)
+    // Peeking does not consume: a discarded visible response must not lose the warning.
+    assert.equal((await (await route(new Request(url))).json()).restartFailure.reason, reason)
+    // An acknowledgement for another marker must not clear this one.
+    const ackRoute = routes.get(UPDATE_PATHS.restartFailureAck).fetch
+    const wrongAck = await ackRoute(new Request('http://localhost' + UPDATE_PATHS.restartFailureAck + '?at=other', { method: 'POST' }))
+    assert.equal(wrongAck.status, 200)
+    assert.equal((await (await route(new Request(url))).json()).restartFailure.reason, reason)
+    // A matching acknowledgement (sent once the panel actually accepted the response) consumes it.
+    const ack = await ackRoute(new Request('http://localhost' + UPDATE_PATHS.restartFailureAck + '?at=' + encodeURIComponent(visible.restartFailure.at), { method: 'POST' }))
+    assert.equal(ack.status, 200)
     assert.equal((await (await route(new Request(url))).json()).restartFailure, undefined)
   } finally {
     if (oldHome === undefined) delete process.env[homeKey]
@@ -3544,10 +3555,11 @@ test('client UpdateTrigger/UpdatePanel: version choices, preflight, status and r
     return { react, render: renderRoot, collect, textOf }
   }
 
-  async function renderAfterCheck({ lang = 'zh-CN', statusPayload, peers, notesPayload = { ok: false } }) {
+  async function renderAfterCheck({ lang = 'zh-CN', statusPayload, statusPayloads, peers, notesPayload = { ok: false } }) {
     const harness = createReactHarness()
     const opened = []
     const requests = []
+    let statusIndex = 0
     let loaded = null
     const store = new Map()
     const sandbox = {
@@ -3559,7 +3571,10 @@ test('client UpdateTrigger/UpdatePanel: version choices, preflight, status and r
           return { ok: true, json: async () => ({ conflicts: await peers }) }
         }
         if (String(url).startsWith('/api/dsh-update/status')) {
-          return { ok: true, status: 200, json: async () => statusPayload }
+          const payload = statusPayloads
+            ? statusPayloads[Math.min(statusIndex++, statusPayloads.length - 1)]
+            : statusPayload
+          return { ok: true, status: 200, json: async () => payload }
         }
         if (String(url).startsWith('/api/dsh-update/release-notes')) {
           return { ok: true, status: 200, json: async () => notesPayload }
@@ -3639,22 +3654,35 @@ test('client UpdateTrigger/UpdatePanel: version choices, preflight, status and r
       assert.ok(collect(pending, (n) => n.props['aria-pressed'] !== undefined).every((n) => n.props.disabled))
       assert.doesNotMatch(textOf(pending), /开始更新|回退到此版本/)
       collect(pending, (n) => n.props['aria-label'] === '关闭')[0].props.onClick()
-      assert.equal(collect(render(), (n) => n.props.role === 'dialog').length, 0)
       resolve([])
       await new Promise(setImmediate)
       assert.ok(!requests.includes('/api/dsh-update/run'))
+      // 响应可以早于 React 卸载提交到达：关闭动作本身必须已经同步作废预检。
+      assert.equal(collect(render(), (n) => n.props.role === 'dialog').length, 0)
     })
   }
 
   await t.test('missing remote tags do not claim success; previous success cannot hide a restart failure', async () => {
-    const { tree, harness, requests } = await renderAfterCheck({
-      statusPayload: { ok: true, localTag, lastUpdate: { ok: true, tag: localTag }, restartFailure: { reason: 'port busy' } },
+    const base = { ok: true, localTag, lastUpdate: { ok: true, tag: localTag } }
+    const at = '2026-12-20T00:00:00.000Z'
+    const { tree, render, harness, requests } = await renderAfterCheck({
+      statusPayloads: [
+        { ...base, restartFailure: { at, reason: 'port busy' } },
+        base,
+      ],
     })
     const { collect, textOf } = harness
     assert.match(textOf(tree), /未找到可用的远程版本/)
     assert.match(textOf(tree), /port busy/)
     assert.doesNotMatch(textOf(tree), /已是最新|上次更新已完成|开始更新|更新时页面会短暂空白/)
+    assert.ok(requests.some((s) => s.startsWith('/api/dsh-update/restart-failure-ack') && s.includes(encodeURIComponent(at))),
+      'accepting a visible response must acknowledge the one-shot marker')
     collect(tree, (n) => n.type === 'button' && textOf(n) === '重新检查')[0].props.onClick()
+    await new Promise(setImmediate)
+    const after = render()
+    // 二次检查拿不到服务端标记（已确认消费），本页会话仍不能把旧成功记录盖回来。
+    assert.match(textOf(after), /port busy/)
+    assert.doesNotMatch(textOf(after), /上次更新已完成/)
     assert.equal(requests.filter((s) => s === '/api/dsh-update/status').length, 2)
   })
 
